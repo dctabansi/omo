@@ -2,6 +2,7 @@ mod buffer;
 mod clipboard;
 mod config;
 mod editor;
+mod highlighter;
 mod terminal;
 
 use anyhow::{Context, Result, bail};
