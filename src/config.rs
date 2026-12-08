@@ -13,6 +13,8 @@ tab_width = 4
 expand_tabs = true
 auto_indent = true
 auto_pairs = true
+# Syntax theme: "auto", "dark" (or "raven"), "light" (or "lite"), or "none"
+syntax_theme = "auto"
 
 [filetypes]
 # Per-filetype tab_width, expand_tabs (true = spaces, false = literal '\t'), and auto_pairs
@@ -146,6 +148,10 @@ fn default_auto_pairs() -> bool {
     true
 }
 
+fn default_syntax_theme() -> String {
+    "auto".to_string()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileTypeConfig {
@@ -221,6 +227,8 @@ pub struct Config {
     pub auto_indent: bool,
     #[serde(default = "default_auto_pairs")]
     pub auto_pairs: bool,
+    #[serde(default = "default_syntax_theme")]
+    pub syntax_theme: String,
     #[serde(
         default = "default_filetypes",
         deserialize_with = "deserialize_filetypes",
@@ -522,6 +530,7 @@ impl Default for Config {
             expand_tabs: true,
             auto_indent: true,
             auto_pairs: true,
+            syntax_theme: default_syntax_theme(),
             theme: ThemeConfig::default(),
             filetypes: default_filetypes(),
             keys: default_keys(),
