@@ -477,6 +477,7 @@ impl Row {
 
     /// Returns a display-column-safe horizontal slice of the tab-expanded `render` string
     /// for viewport rendering within `max_cols` terminal columns.
+    #[allow(dead_code)]
     pub fn slice_chars(&self, col_offset: usize, max_cols: usize) -> String {
         if max_cols == 0 {
             return String::new();

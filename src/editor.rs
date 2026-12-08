@@ -19,6 +19,7 @@ use crate::buffer::{
 };
 use crate::clipboard::ClipboardManager;
 use crate::config::{Action, Config};
+use crate::highlighter::{CellStyle, Highlighter, RowRenderContext};
 use crate::terminal::Terminal;
 
 fn truncate_to_display_width(s: &str, max_cols: usize) -> (String, usize) {
@@ -116,6 +117,7 @@ pub struct Editor {
     pub config: Config,
     pub selection: Option<Selection>,
     pub clipboard: ClipboardManager,
+    pub highlighter: Highlighter,
     last_click: Option<(Instant, Position, u8)>,
     pub viewport_scrolled_by_mouse: bool,
     cx: usize,
@@ -138,6 +140,8 @@ impl Editor {
     pub fn with_config(mut buffer: Buffer, config: Config) -> Self {
         let (tab_width, _) = config.resolve_filetype_settings(buffer.filename.as_deref());
         buffer.set_tab_width(tab_width);
+        let highlighter =
+            Highlighter::with_background(&config.syntax_theme, config.theme.background);
         let status_message = if buffer.read_only {
             let name = buffer.filename.as_deref().unwrap_or("[No Name]");
             Some(format!(
@@ -152,6 +156,7 @@ impl Editor {
             config,
             selection: None,
             clipboard: ClipboardManager::new(),
+            highlighter,
             last_click: None,
             viewport_scrolled_by_mouse: false,
             cx: 0,
@@ -164,6 +169,13 @@ impl Editor {
             status_message,
             prompt: PromptState::None,
         }
+    }
+
+    /// Returns the detected syntax name for the active buffer.
+    pub fn detected_syntax_name(&self) -> String {
+        let first_line = self.buffer.get_row(0).map(|r| r.text());
+        self.highlighter
+            .detect_syntax_name(self.buffer.filename.as_deref(), first_line.as_deref())
     }
 
     /// Returns the active non-empty selection, if any.
@@ -1756,71 +1768,69 @@ impl Editor {
         file_row: usize,
         buffer_row: &crate::buffer::Row,
         text_cols: usize,
+        syntax_name: &str,
     ) -> Result<()> {
-        let Some(sel) = self.active_selection() else {
-            let render_text = buffer_row.slice_chars(self.col_offset, text_cols);
-            queue!(stdout, Print(render_text))?;
-            return Ok(());
+        let search_query = match &self.prompt {
+            PromptState::Search {
+                query,
+                case_sensitive,
+                ..
+            } if !query.is_empty() => Some((query.as_str(), *case_sensitive)),
+            _ => None,
         };
 
-        let (start, end) = sel.ordered();
-        if file_row < start.row || file_row > end.row {
-            let render_text = buffer_row.slice_chars(self.col_offset, text_cols);
-            queue!(stdout, Print(render_text))?;
-            return Ok(());
-        }
-
-        let sel_start_cx = if file_row == start.row { start.col } else { 0 };
-        let sel_end_cx = if file_row == end.row {
-            end.col
-        } else {
-            buffer_row.len
+        let ctx = RowRenderContext {
+            row: buffer_row,
+            file_row,
+            col_offset: self.col_offset,
+            max_cols: text_cols,
+            syntax_enabled: self.highlighter.is_enabled(),
+            syntax_name,
+            selection: self.active_selection(),
+            search_query,
+            default_fg: self.config.theme.foreground,
+            default_bg: self.config.theme.background,
+            selection_bg: self.config.theme.selection_bg,
+            selection_fg: self.config.theme.selection_fg,
         };
-        let sel_start_rx = buffer_row.cx_to_rx(sel_start_cx);
-        let sel_end_rx = buffer_row.cx_to_rx(sel_end_cx);
 
-        if text_cols == 0 {
-            return Ok(());
-        }
-        let end_col = self.col_offset.saturating_add(text_cols);
-        let mut rx = 0;
-        let mut current_selected = false;
+        let spans = self.highlighter.compose_row_spans(&ctx);
+        let mut prev_style = CellStyle {
+            fg: self.config.theme.foreground,
+            bg: self.config.theme.background,
+            reverse: false,
+        };
 
-        for c in buffer_row.render.chars() {
-            let w = char_display_width(c);
-            let next_rx = rx + w;
-            if next_rx <= self.col_offset {
-                rx = next_rx;
-                continue;
-            }
-            if next_rx > end_col {
-                break;
-            }
-            let is_sel = rx >= sel_start_rx && rx < sel_end_rx;
-            if is_sel != current_selected {
-                if is_sel {
-                    if let Some((r, g, b)) = self.config.theme.selection_bg {
-                        queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
-                    } else {
-                        queue!(stdout, SetAttribute(Attribute::Reverse))?;
-                    }
-                    if let Some((r, g, b)) = self.config.theme.selection_fg {
-                        queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
-                    }
+        for span in spans {
+            if span.style.reverse != prev_style.reverse {
+                if span.style.reverse {
+                    queue!(stdout, SetAttribute(Attribute::Reverse))?;
                 } else {
-                    queue!(stdout, SetAttribute(Attribute::NoReverse), ResetColor)?;
-                    self.apply_editor_theme(stdout)?;
+                    queue!(stdout, SetAttribute(Attribute::NoReverse))?;
                 }
-                current_selected = is_sel;
             }
-            queue!(stdout, Print(c))?;
-            rx = next_rx;
+            if span.style.bg != prev_style.bg {
+                if let Some((r, g, b)) = span.style.bg {
+                    queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
+                } else {
+                    queue!(stdout, SetBackgroundColor(Color::Reset))?;
+                }
+            }
+            if span.style.fg != prev_style.fg {
+                if let Some((r, g, b)) = span.style.fg {
+                    queue!(stdout, SetForegroundColor(Color::Rgb { r, g, b }))?;
+                } else {
+                    queue!(stdout, SetForegroundColor(Color::Reset))?;
+                }
+            }
+            queue!(stdout, Print(&span.text))?;
+            prev_style = span.style;
         }
 
-        if current_selected {
-            queue!(stdout, SetAttribute(Attribute::NoReverse), ResetColor)?;
-            self.apply_editor_theme(stdout)?;
+        if prev_style.reverse {
+            queue!(stdout, SetAttribute(Attribute::NoReverse))?;
         }
+        self.apply_editor_theme(stdout)?;
         Ok(())
     }
 
@@ -1828,6 +1838,7 @@ impl Editor {
     fn draw_rows(&self, stdout: &mut std::io::Stdout, cols: u16, rows: u16) -> Result<()> {
         let (text_cols, text_rows) = self.text_viewport(cols, rows);
         let gutter_w = self.gutter_width();
+        let syntax_name = self.detected_syntax_name();
 
         for row in 0..text_rows {
             let file_row = self.row_offset + row;
@@ -1842,7 +1853,7 @@ impl Editor {
                     SetAttribute(Attribute::Reset)
                 )?;
                 self.apply_editor_theme(stdout)?;
-                self.draw_row_content(stdout, file_row, buffer_row, text_cols)?;
+                self.draw_row_content(stdout, file_row, buffer_row, text_cols, &syntax_name)?;
             } else if self.buffer.is_empty() && file_row == 0 {
                 let gutter = self.format_gutter_line(0);
                 queue!(
