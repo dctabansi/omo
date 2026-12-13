@@ -15,6 +15,8 @@ auto_indent = true
 auto_pairs = true
 # Syntax theme: "auto", "dark" (or "raven"), "light" (or "lite"), or "none"
 syntax_theme = "auto"
+show_welcome = true
+show_tab_line = true
 
 [filetypes]
 # Per-filetype tab_width, expand_tabs (true = spaces, false = literal '\t'), and auto_pairs
@@ -107,13 +109,22 @@ zsh         = { tab_width = 4, expand_tabs = true }
 "ctrl+f"           = "find"
 "alt+f"            = "find"
 "f3"               = "find"
+"f1"               = "toggle_help"
+"alt+h"            = "toggle_help"
 
 [theme]
-# Optional 24-bit RGB colors: [R, G, B]
-# background = [30, 30, 46]
-# foreground = [205, 214, 244]
-# status_bg  = [49, 50, 68]
-# status_fg  = [180, 190, 254]
+# Optional 24-bit RGB overrides: [R, G, B]
+# Leave background fields unset to match the terminal's native/transparent background.
+# Unset UI colors automatically adapt to dark (Raven) or light (Islands Light) terminals.
+# background   = [8, 9, 9]
+# foreground   = [188, 190, 196]
+# status_bg    = [8, 9, 9]
+# status_fg    = [176, 177, 179]
+# tab_bg       = [8, 9, 9]
+# tab_fg       = [223, 225, 229]
+# gutter_bg    = [8, 9, 9]
+# gutter_fg    = [75, 80, 89]
+# selection_bg = [33, 66, 131]
 "#;
 
 fn default_tab_width() -> usize {
@@ -150,6 +161,14 @@ fn default_auto_pairs() -> bool {
 
 fn default_syntax_theme() -> String {
     "auto".to_string()
+}
+
+fn default_show_welcome() -> bool {
+    true
+}
+
+fn default_show_tab_line() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +248,10 @@ pub struct Config {
     pub auto_pairs: bool,
     #[serde(default = "default_syntax_theme")]
     pub syntax_theme: String,
+    #[serde(default = "default_show_welcome")]
+    pub show_welcome: bool,
+    #[serde(default = "default_show_tab_line")]
+    pub show_tab_line: bool,
     #[serde(
         default = "default_filetypes",
         deserialize_with = "deserialize_filetypes",
@@ -256,9 +279,52 @@ pub struct ThemeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_fg: Option<(u8, u8, u8)>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_bg: Option<(u8, u8, u8)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab_fg: Option<(u8, u8, u8)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gutter_bg: Option<(u8, u8, u8)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gutter_fg: Option<(u8, u8, u8)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_bg: Option<(u8, u8, u8)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_fg: Option<(u8, u8, u8)>,
+}
+
+impl ThemeConfig {
+    /// Fills in any unset (`None`) UI palette entries using either the light (JetBrains Islands Light)
+    /// or dark (Raven) defaults, while leaving background fields unset (`None`) unless explicitly
+    /// configured so the terminal's native or semi-transparent background is preserved across all zones.
+    pub fn resolve(&self, is_light: bool) -> Self {
+        if is_light {
+            Self {
+                background: self.background,
+                foreground: self.foreground.or(Some((8, 8, 8))),
+                status_bg: self.status_bg,
+                status_fg: self.status_fg.or(Some((64, 64, 64))),
+                tab_bg: self.tab_bg,
+                tab_fg: self.tab_fg.or(Some((0, 0, 0))),
+                gutter_bg: self.gutter_bg,
+                gutter_fg: self.gutter_fg.or(Some((118, 122, 138))),
+                selection_bg: self.selection_bg.or(Some((166, 210, 255))),
+                selection_fg: self.selection_fg,
+            }
+        } else {
+            Self {
+                background: self.background,
+                foreground: self.foreground.or(Some((188, 190, 196))),
+                status_bg: self.status_bg,
+                status_fg: self.status_fg.or(Some((176, 177, 179))),
+                tab_bg: self.tab_bg,
+                tab_fg: self.tab_fg.or(Some((223, 225, 229))),
+                gutter_bg: self.gutter_bg,
+                gutter_fg: self.gutter_fg.or(Some((75, 80, 89))),
+                selection_bg: self.selection_bg.or(Some((33, 66, 131))),
+                selection_fg: self.selection_fg,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +352,7 @@ pub enum Action {
     DeleteWordLeft,
     DeleteWordRight,
     GotoLine,
+    ToggleHelp,
 }
 
 pub fn default_filetypes() -> HashMap<String, FileTypeConfig> {
@@ -418,6 +485,8 @@ pub fn default_keys() -> HashMap<String, Vec<Action>> {
     bind("alt+delete", Action::DeleteWordRight);
     bind("ctrl+g", Action::GotoLine);
     bind("alt+g", Action::GotoLine);
+    bind("f1", Action::ToggleHelp);
+    bind("alt+h", Action::ToggleHelp);
     keys
 }
 
@@ -531,6 +600,8 @@ impl Default for Config {
             auto_indent: true,
             auto_pairs: true,
             syntax_theme: default_syntax_theme(),
+            show_welcome: true,
+            show_tab_line: true,
             theme: ThemeConfig::default(),
             filetypes: default_filetypes(),
             keys: default_keys(),
@@ -1332,7 +1403,7 @@ auto_pairs = true
         );
         assert!(updated.contains("# omo configuration file"));
         assert!(updated.contains("# Global fallback settings"));
-        assert!(updated.contains("# Optional 24-bit RGB colors: [R, G, B]"));
+        assert!(updated.contains("# Optional 24-bit RGB overrides: [R, G, B]"));
 
         let parsed = Config::from_toml_str(&updated).unwrap();
         assert_eq!(parsed.tab_width, 2);
