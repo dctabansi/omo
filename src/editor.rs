@@ -232,11 +232,17 @@ impl Editor {
         u16::from(self.config.show_tab_line)
     }
 
+    /// Returns `true` when an interactive prompt bar should be rendered below the status bar.
+    pub fn has_prompt_bar(&self) -> bool {
+        !matches!(self.prompt, PromptState::None)
+    }
+
     /// Computes the text viewport dimensions `(text_cols, text_rows)` after reserving the gutter,
-    /// the top tab bar (when enabled), and the bottom status bar row.
+    /// the top tab bar (when enabled), the status bar row, and the bottom prompt bar (when active).
     pub fn text_viewport(&self, cols: u16, rows: u16) -> (usize, usize) {
         let text_cols = (cols as usize).saturating_sub(self.gutter_width());
-        let reserved_rows = if self.config.show_tab_line { 2 } else { 1 };
+        let reserved_rows =
+            usize::from(self.config.show_tab_line) + 1 + usize::from(self.has_prompt_bar());
         let text_rows = (rows as usize).saturating_sub(reserved_rows);
         (text_cols, text_rows)
     }
@@ -344,14 +350,9 @@ impl Editor {
 
     /// Returns `true` if the active cursor should be shown on screen for a viewport of `text_rows` lines.
     /// When the user has scrolled the viewport away from `self.cy` with the mouse wheel (and no
-    /// bottom-bar prompt is active), the hardware cursor is hidden until the cursor re-enters view.
+    /// bottom prompt bar is active), the hardware cursor is hidden until the cursor re-enters view.
     pub fn is_cursor_visible(&self, text_rows: usize) -> bool {
-        if matches!(
-            self.prompt,
-            PromptState::SaveAs { .. }
-                | PromptState::ConfirmSudoSave { .. }
-                | PromptState::GotoLine { .. }
-        ) {
+        if self.has_prompt_bar() {
             return true;
         }
         let rows_bound = text_rows.max(1);
@@ -402,7 +403,7 @@ impl Editor {
     }
 
     /// Computes the active hardware cursor screen coordinates, placing the cursor on the bottom
-    /// status bar when typing in the `SaveAs`, `ConfirmSudoSave`, or `GotoLine` prompt and clamping to terminal bounds.
+    /// prompt bar (below the status bar) when an interactive prompt is active and clamping to terminal bounds.
     pub fn active_cursor_screen_position(&self, cols: u16, rows: u16) -> (u16, u16) {
         let max_col = cols.saturating_sub(1);
         let max_row = rows.saturating_sub(1);
@@ -417,12 +418,22 @@ impl Editor {
                 let width = str_display_width(prompt_prefix).min(u16::MAX as usize) as u16;
                 return (width.min(max_col), max_row);
             }
+            PromptState::Search {
+                query,
+                case_sensitive,
+                ..
+            } => {
+                let mode = if *case_sensitive { "Aa" } else { "aa" };
+                let prompt_prefix = format!(" Search [{mode}]: {query}");
+                let width = str_display_width(&prompt_prefix).min(u16::MAX as usize) as u16;
+                return (width.min(max_col), max_row);
+            }
             PromptState::GotoLine { input } => {
                 let prompt_prefix = format!(" Go to line: {input}");
                 let width = str_display_width(&prompt_prefix).min(u16::MAX as usize) as u16;
                 return (width.min(max_col), max_row);
             }
-            _ => {}
+            PromptState::None => {}
         }
         let (screen_cx, screen_cy) = self.cursor_screen_position();
         let max_text_row = rows.saturating_sub(2);
@@ -435,30 +446,13 @@ impl Editor {
             return String::new();
         }
 
-        let left = match &self.prompt {
-            PromptState::SaveAs { input } => format!(" Save as: {input}"),
-            PromptState::ConfirmSudoSave { .. } => {
-                " Permission denied. Save with sudo? (y/n): ".to_string()
-            }
-            PromptState::Search {
-                query,
-                case_sensitive,
-                ..
-            } => {
-                let mode = if *case_sensitive { "Aa" } else { "aa" };
-                format!(" Search [{mode}] (Alt+C case, arrows/Enter): {query}")
-            }
-            PromptState::GotoLine { input } => format!(" Go to line: {input}"),
-            PromptState::None => {
-                let name = self.buffer.filename.as_deref().unwrap_or("[No Name]");
-                let dirty = if self.buffer.dirty { "[+]" } else { "" };
-                let syntax = self.detected_syntax_name();
-                if let Some(msg) = &self.status_message {
-                    format!(" {name}{dirty} │ {syntax} │ {msg}")
-                } else {
-                    format!(" {name}{dirty} │ {syntax}")
-                }
-            }
+        let name = self.buffer.filename.as_deref().unwrap_or("[No Name]");
+        let dirty = if self.buffer.dirty { "[+]" } else { "" };
+        let syntax = self.detected_syntax_name();
+        let left = if let Some(msg) = &self.status_message {
+            format!(" {name}{dirty} │ {syntax} │ {msg}")
+        } else {
+            format!(" {name}{dirty} │ {syntax}")
         };
 
         let eol = if self.buffer.crlf { "CRLF" } else { "LF" };
@@ -475,15 +469,6 @@ impl Editor {
         if left_len + right_len <= cols {
             let padding = " ".repeat(cols - left_len - right_len);
             format!("{clean_left}{padding}{clean_right}")
-        } else if !matches!(self.prompt, PromptState::None) {
-            if left_len <= cols {
-                let padding = " ".repeat(cols - left_len);
-                format!("{clean_left}{padding}")
-            } else {
-                let (tail, tail_w) = tail_to_display_width(&clean_left, cols);
-                let padding = " ".repeat(cols - tail_w);
-                format!("{tail}{padding}")
-            }
         } else if right_len < cols {
             let keep_left = cols - right_len;
             let (truncated_left, trunc_w) = truncate_to_display_width(&clean_left, keep_left);
@@ -493,6 +478,40 @@ impl Editor {
             let (truncated_right, trunc_w) = truncate_to_display_width(&clean_right, cols);
             let padding = " ".repeat(cols - trunc_w);
             format!("{truncated_right}{padding}")
+        }
+    }
+
+    /// Formats the interactive prompt bar displayed on the line below the status bar.
+    pub fn format_prompt_bar(&self, cols: usize) -> String {
+        if cols == 0 {
+            return String::new();
+        }
+
+        let raw = match &self.prompt {
+            PromptState::SaveAs { input } => format!(" Save as: {input}"),
+            PromptState::ConfirmSudoSave { .. } => {
+                " Permission denied. Save with sudo? (y/n): ".to_string()
+            }
+            PromptState::Search {
+                query,
+                case_sensitive,
+                ..
+            } => {
+                let mode = if *case_sensitive { "Aa" } else { "aa" };
+                format!(" Search [{mode}]: {query}")
+            }
+            PromptState::GotoLine { input } => format!(" Go to line: {input}"),
+            PromptState::None => return String::new(),
+        };
+
+        let (clean, width) = truncate_to_display_width(&raw, usize::MAX);
+        if width <= cols {
+            let padding = " ".repeat(cols - width);
+            format!("{clean}{padding}")
+        } else {
+            let (tail, tail_w) = tail_to_display_width(&clean, cols);
+            let padding = " ".repeat(cols - tail_w);
+            format!("{tail}{padding}")
         }
     }
 
@@ -1913,7 +1932,11 @@ impl Editor {
             self.draw_tab_line(&mut stdout, cols)?;
         }
         self.draw_rows(&mut stdout, cols, rows)?;
-        self.draw_status_bar(&mut stdout, cols)?;
+        let show_prompt_row = self.has_prompt_bar() && rows >= 2;
+        self.draw_status_bar(&mut stdout, cols, show_prompt_row)?;
+        if show_prompt_row {
+            self.draw_prompt_bar(&mut stdout, cols)?;
+        }
 
         if self.show_help {
             let box_lines = self.format_help_box();
@@ -2195,8 +2218,13 @@ impl Editor {
         Ok(())
     }
 
-    /// Draws the inverted or custom-themed status bar on the bottom terminal row.
-    fn draw_status_bar(&self, stdout: &mut std::io::Stdout, cols: u16) -> Result<()> {
+    /// Draws the inverted or custom-themed status bar.
+    fn draw_status_bar(
+        &self,
+        stdout: &mut std::io::Stdout,
+        cols: u16,
+        newline_after: bool,
+    ) -> Result<()> {
         let status = self.format_status_bar(cols as usize);
         let has_custom_status_theme =
             self.config.theme.status_bg.is_some() || self.config.theme.status_fg.is_some();
@@ -2216,6 +2244,23 @@ impl Editor {
         queue!(
             stdout,
             Print(status),
+            Clear(ClearType::UntilNewLine),
+            ResetColor,
+            SetAttribute(Attribute::Reset)
+        )?;
+        if newline_after {
+            queue!(stdout, Print("\r\n"))?;
+        }
+        Ok(())
+    }
+
+    /// Draws the dedicated interactive prompt bar on the bottom terminal row below the status bar.
+    fn draw_prompt_bar(&self, stdout: &mut std::io::Stdout, cols: u16) -> Result<()> {
+        let prompt = self.format_prompt_bar(cols as usize);
+        self.apply_editor_theme(stdout)?;
+        queue!(
+            stdout,
+            Print(prompt),
             Clear(ClearType::UntilNewLine),
             ResetColor,
             SetAttribute(Attribute::Reset)
@@ -2591,15 +2636,30 @@ mod tests {
     }
 
     #[test]
-    fn status_bar_preserves_active_prompt_tail_on_narrow_terminals() {
-        let mut editor = Editor::new(Buffer::from_lines(&["hello"]));
+    fn prompt_bar_renders_below_status_bar_and_preserves_long_search_tail() {
+        let mut buf = Buffer::from_lines(&["hello"]);
+        buf.filename = Some("notes.rs".to_string());
+        let mut editor = Editor::new(buf);
+        assert_eq!(editor.text_viewport(80, 24), (75, 22));
+
         editor.trigger_find();
+        // Active search prompt reserves an extra row below the status bar
+        assert_eq!(editor.text_viewport(80, 24), (75, 21));
+
         for ch in "very_long_search_query_tail".chars() {
-            editor.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 24);
+            editor.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 21);
         }
-        let bar = editor.format_status_bar(40);
-        assert_eq!(bar.chars().count(), 40);
-        assert!(bar.ends_with("very_long_search_query_tail"));
+
+        // Status bar keeps file name and line count intact while searching
+        let status = editor.format_status_bar(50);
+        assert_eq!(status.chars().count(), 50);
+        assert!(status.starts_with(" notes.rs │ Rust"));
+        assert!(status.ends_with("LF │ Ln 1, Col 1 │ 1 lines "));
+
+        // Dedicated prompt bar below the status bar shows the search query tail on narrow terminals
+        let prompt = editor.format_prompt_bar(30);
+        assert_eq!(prompt.chars().count(), 30);
+        assert!(prompt.ends_with("very_long_search_query_tail"));
     }
 
     #[test]
