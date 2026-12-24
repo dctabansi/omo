@@ -559,6 +559,72 @@ impl Row {
     pub fn char_at(&self, index: usize) -> Option<char> {
         self.buffer.chars().nth(index)
     }
+
+    /// Computes visual `(start_rx, end_rx)` column segments for soft-wrapping this row
+    /// within `wrap_cols` display columns, keeping whole words together whenever a word
+    /// fits within `wrap_cols` and only splitting mid-word when a single contiguous word
+    /// exceeds `wrap_cols`.
+    pub fn wrap_segments(&self, wrap_cols: usize) -> Vec<(usize, usize)> {
+        let max_w = wrap_cols.max(1);
+        if self.render_len == 0 {
+            return vec![(0, 0)];
+        }
+        let tab_w = self.tab_width.max(1);
+        let mut segments = Vec::new();
+        let mut seg_start_rx = 0usize;
+        let mut word_start_rx = 0usize;
+        let mut in_word = false;
+        let mut rx = 0usize;
+
+        for c in self.buffer.chars() {
+            let is_ws = c == ' ' || c == '\t';
+            if !is_ws && !in_word {
+                word_start_rx = rx;
+                in_word = true;
+            } else if is_ws {
+                in_word = false;
+            }
+
+            let char_w = if c == '\t' {
+                tab_w - (rx % tab_w)
+            } else {
+                char_display_width(sanitize_render_char(c))
+            };
+            if char_w == 0 {
+                continue;
+            }
+            let next_rx = rx + char_w;
+
+            if next_rx - seg_start_rx > max_w {
+                if !is_ws && word_start_rx > seg_start_rx {
+                    segments.push((seg_start_rx, word_start_rx));
+                    seg_start_rx = word_start_rx;
+                }
+                while next_rx - seg_start_rx > max_w {
+                    if rx > seg_start_rx {
+                        segments.push((seg_start_rx, rx));
+                        seg_start_rx = rx;
+                        if !is_ws {
+                            word_start_rx = seg_start_rx;
+                        }
+                    } else {
+                        segments.push((seg_start_rx, next_rx));
+                        seg_start_rx = next_rx;
+                        if !is_ws {
+                            word_start_rx = seg_start_rx;
+                        }
+                        break;
+                    }
+                }
+            }
+            rx = next_rx;
+        }
+
+        if seg_start_rx < rx || segments.is_empty() {
+            segments.push((seg_start_rx, rx));
+        }
+        segments
+    }
 }
 
 const MAX_UNDO_HISTORY: usize = 200;
@@ -650,6 +716,7 @@ pub struct BufferSnapshot {
 /// Holds the entirety of a text buffer.
 pub struct Buffer {
     rows: Vec<Arc<Row>>,
+    saved_rows: Vec<Arc<Row>>,
     pub filename: Option<String>,
     pub dirty: bool,
     pub read_only: bool,
@@ -665,6 +732,7 @@ impl Default for Buffer {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            saved_rows: Vec::new(),
             filename: None,
             dirty: false,
             read_only: false,
@@ -679,6 +747,18 @@ impl Default for Buffer {
 }
 
 impl Buffer {
+    fn rows_match(a: &[Arc<Row>], b: &[Arc<Row>]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(ra, rb)| Arc::ptr_eq(ra, rb) || ra.buffer == rb.buffer)
+    }
+
+    /// Recomputes `self.dirty` by comparing `self.rows` against the last saved/initial `self.saved_rows`.
+    pub fn refresh_dirty(&mut self) {
+        self.dirty = !Self::rows_match(&self.rows, &self.saved_rows);
+    }
+
     /// Creates a new empty buffer.
     pub fn new() -> Self {
         Self::default()
@@ -690,6 +770,7 @@ impl Buffer {
         let read_only = detect_file_read_only(&filename);
         Self {
             rows: Vec::new(),
+            saved_rows: Vec::new(),
             filename: Some(filename),
             dirty: false,
             read_only,
@@ -705,8 +786,11 @@ impl Buffer {
     /// Creates a buffer populated from a slice of string lines.
     #[allow(dead_code)]
     pub fn from_lines(lines: &[&str]) -> Self {
+        let rows: Vec<Arc<Row>> = lines.iter().copied().map(Row::from).map(Arc::new).collect();
+        let saved_rows = rows.clone();
         Self {
-            rows: lines.iter().copied().map(Row::from).map(Arc::new).collect(),
+            rows,
+            saved_rows,
             filename: None,
             dirty: false,
             read_only: false,
@@ -737,9 +821,14 @@ impl Buffer {
                         let clean = line.strip_suffix('\r').unwrap_or(line);
                         rows.push(Arc::new(Row::from(clean)));
                     }
+                    if rows.len() == 1 && rows[0].len == 0 {
+                        rows.clear();
+                    }
                 }
+                let saved_rows = rows.clone();
                 Ok(Self {
                     rows,
+                    saved_rows,
                     filename: Some(filename.to_string()),
                     dirty: false,
                     read_only,
@@ -800,7 +889,7 @@ impl Buffer {
             dirty: self.dirty,
         });
         self.rows = snapshot.rows;
-        self.dirty = snapshot.dirty;
+        self.refresh_dirty();
         self.coalesce_insert_pos = None;
         Some((snapshot.cx, snapshot.cy))
     }
@@ -819,7 +908,7 @@ impl Buffer {
             dirty: self.dirty,
         });
         self.rows = snapshot.rows;
-        self.dirty = snapshot.dirty;
+        self.refresh_dirty();
         self.coalesce_insert_pos = None;
         Some((snapshot.cx, snapshot.cy))
     }
@@ -922,7 +1011,7 @@ impl Buffer {
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
         }
         Arc::make_mut(&mut self.rows[cy]).insert_char(cx, c);
-        self.dirty = true;
+        self.refresh_dirty();
         self.coalesce_insert_pos = None;
     }
 
@@ -938,7 +1027,7 @@ impl Buffer {
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
         }
         Arc::make_mut(&mut self.rows[cy]).insert_char(cx, c);
-        self.dirty = true;
+        self.refresh_dirty();
         self.coalesce_insert_pos = if c.is_whitespace() {
             None
         } else {
@@ -966,13 +1055,13 @@ impl Buffer {
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
             self.rows
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
-            self.dirty = true;
+            self.refresh_dirty();
             return (0, 1);
         }
         if cy >= self.rows.len() {
             self.rows
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
-            self.dirty = true;
+            self.refresh_dirty();
             return (0, self.rows.len() - 1);
         }
 
@@ -991,8 +1080,107 @@ impl Buffer {
         let mut new_row = Row::with_tab_width(&indent, self.tab_width);
         new_row.append(&tail);
         self.rows.insert(cy + 1, Arc::new(new_row));
-        self.dirty = true;
+        self.refresh_dirty();
         (indent_len, cy + 1)
+    }
+
+    /// Splits the row at `(cx, cy)` with smart bracket/tag indentation when `auto_indent` is `true`:
+    /// - If the cursor sits between matching delimiters (`{ | }`, `[ | ]`, `( | )`, `< | >`, or `>|</`),
+    ///   inserts an extra-indented middle line and places the closing delimiter on the line below aligned
+    ///   with the current line's base indentation.
+    /// - If the text before the cursor ends with an unclosed `{`, `[`, or `(`, indents the new line by
+    ///   one additional tab stop.
+    pub fn insert_newline_smart(
+        &mut self,
+        cx: usize,
+        cy: usize,
+        auto_indent: bool,
+        tab_width: usize,
+        expand_tabs: bool,
+    ) -> (usize, usize) {
+        if !auto_indent || self.rows.is_empty() || cy >= self.rows.len() {
+            return self.insert_newline_with_indent(cx, cy, auto_indent);
+        }
+
+        let row_chars: Vec<char> = self.rows[cy].buffer.chars().collect();
+        let clamped_cx = cx.min(row_chars.len());
+        let base_indent: String = row_chars
+            .iter()
+            .take(clamped_cx)
+            .take_while(|&&c| c == ' ' || c == '\t')
+            .collect();
+        let one_indent = if expand_tabs {
+            " ".repeat(tab_width.max(1))
+        } else {
+            "\t".to_string()
+        };
+
+        let before_idx = row_chars[..clamped_cx]
+            .iter()
+            .rposition(|&c| c != ' ' && c != '\t');
+        let after_offset = row_chars[clamped_cx..]
+            .iter()
+            .position(|&c| c != ' ' && c != '\t');
+
+        let prev_non_ws = before_idx.map(|i| row_chars[i]);
+        let after_idx = after_offset.map(|off| clamped_cx + off);
+        let next_non_ws = after_idx.map(|i| row_chars[i]);
+
+        let is_between_pair = matches!(
+            (prev_non_ws, next_non_ws),
+            (Some('{'), Some('}'))
+                | (Some('['), Some(']'))
+                | (Some('('), Some(')'))
+                | (Some('<'), Some('>'))
+        ) || (prev_non_ws == Some('>')
+            && after_idx.is_some_and(|idx| {
+                row_chars.get(idx) == Some(&'<') && row_chars.get(idx + 1) == Some(&'/')
+            }));
+
+        if is_between_pair && let (Some(b_idx), Some(a_idx)) = (before_idx, after_idx) {
+            self.record_snapshot(cx, cy);
+            let head_str: String = row_chars[..=b_idx].iter().collect();
+            let tail_str: String = row_chars[a_idx..].iter().collect();
+            let inner_indent = format!("{base_indent}{one_indent}");
+            let inner_cx = inner_indent.chars().count();
+            let closing_line = format!("{base_indent}{tail_str}");
+
+            self.rows[cy] = Arc::new(Row::with_tab_width(&head_str, self.tab_width));
+            self.rows.insert(
+                cy + 1,
+                Arc::new(Row::with_tab_width(&inner_indent, self.tab_width)),
+            );
+            self.rows.insert(
+                cy + 2,
+                Arc::new(Row::with_tab_width(&closing_line, self.tab_width)),
+            );
+            self.refresh_dirty();
+            return (inner_cx, cy + 1);
+        }
+
+        if matches!(prev_non_ws, Some('{' | '[' | '('))
+            && let Some(b_idx) = before_idx
+        {
+            self.record_snapshot(cx, cy);
+            let head_str: String = row_chars[..=b_idx].iter().collect();
+            let tail_str: String = match after_idx {
+                Some(a_idx) => row_chars[a_idx..].iter().collect(),
+                None => String::new(),
+            };
+            let inner_indent = format!("{base_indent}{one_indent}");
+            let inner_cx = inner_indent.chars().count();
+            let new_line_str = format!("{inner_indent}{tail_str}");
+
+            self.rows[cy] = Arc::new(Row::with_tab_width(&head_str, self.tab_width));
+            self.rows.insert(
+                cy + 1,
+                Arc::new(Row::with_tab_width(&new_line_str, self.tab_width)),
+            );
+            self.refresh_dirty();
+            return (inner_cx, cy + 1);
+        }
+
+        self.insert_newline_with_indent(cx, cy, auto_indent)
     }
 
     /// Inserts a new line below `cy` indented to match `cy`'s leading whitespace without
@@ -1004,7 +1192,7 @@ impl Buffer {
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
             self.rows
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
-            self.dirty = true;
+            self.refresh_dirty();
             return (0, 1);
         }
 
@@ -1017,7 +1205,7 @@ impl Buffer {
         let new_cx = indent.chars().count();
         let new_row = Row::with_tab_width(&indent, self.tab_width);
         self.rows.insert(target_cy + 1, Arc::new(new_row));
-        self.dirty = true;
+        self.refresh_dirty();
         (new_cx, target_cy + 1)
     }
 
@@ -1028,7 +1216,7 @@ impl Buffer {
         if self.rows.is_empty() {
             self.rows
                 .push(Arc::new(Row::with_tab_width("", self.tab_width)));
-            self.dirty = true;
+            self.refresh_dirty();
             return (0, 0);
         }
 
@@ -1041,7 +1229,7 @@ impl Buffer {
         let new_cx = indent.chars().count();
         let new_row = Row::with_tab_width(&indent, self.tab_width);
         self.rows.insert(target_cy, Arc::new(new_row));
-        self.dirty = true;
+        self.refresh_dirty();
         (new_cx, target_cy)
     }
 
@@ -1053,7 +1241,7 @@ impl Buffer {
         self.record_snapshot(cx, cy);
         let cloned = Arc::clone(&self.rows[cy]);
         self.rows.insert(cy + 1, cloned);
-        self.dirty = true;
+        self.refresh_dirty();
         Some((cx.min(self.rows[cy + 1].len), cy + 1))
     }
 
@@ -1064,7 +1252,7 @@ impl Buffer {
         }
         self.record_snapshot(cx, cy);
         self.rows.swap(cy - 1, cy);
-        self.dirty = true;
+        self.refresh_dirty();
         Some((cx.min(self.rows[cy - 1].len), cy - 1))
     }
 
@@ -1075,7 +1263,7 @@ impl Buffer {
         }
         self.record_snapshot(cx, cy);
         self.rows.swap(cy, cy + 1);
-        self.dirty = true;
+        self.refresh_dirty();
         Some((cx.min(self.rows[cy + 1].len), cy + 1))
     }
 
@@ -1112,7 +1300,7 @@ impl Buffer {
         if self.rows.len() == 1 && self.rows[0].len == 0 {
             self.rows.clear();
         }
-        self.dirty = true;
+        self.refresh_dirty();
         Some(cx.saturating_sub(remove_count))
     }
 
@@ -1221,7 +1409,7 @@ impl Buffer {
         if self.rows.len() == 1 && self.rows[0].len == 0 {
             self.rows.clear();
         }
-        self.dirty = true;
+        self.refresh_dirty();
         Some((target_cx, cy))
     }
 
@@ -1251,7 +1439,7 @@ impl Buffer {
         if self.rows.len() == 1 && self.rows[0].len == 0 {
             self.rows.clear();
         }
-        self.dirty = true;
+        self.refresh_dirty();
         true
     }
 
@@ -1266,7 +1454,7 @@ impl Buffer {
             if self.rows.len() == 1 && self.rows[0].len == 0 {
                 self.rows.clear();
             }
-            self.dirty = true;
+            self.refresh_dirty();
             self.coalesce_insert_pos = None;
             Some((target_cx, cy))
         } else if cy > 0 {
@@ -1276,7 +1464,7 @@ impl Buffer {
             if self.rows.len() == 1 && self.rows[0].len == 0 {
                 self.rows.clear();
             }
-            self.dirty = true;
+            self.refresh_dirty();
             self.coalesce_insert_pos = None;
             Some((prev_len, cy - 1))
         } else {
@@ -1304,7 +1492,7 @@ impl Buffer {
             if self.rows.len() == 1 && self.rows[0].len == 0 {
                 self.rows.clear();
             }
-            self.dirty = true;
+            self.refresh_dirty();
             self.coalesce_insert_pos = None;
             true
         } else if cy + 1 < self.rows.len() {
@@ -1313,7 +1501,7 @@ impl Buffer {
             if self.rows.len() == 1 && self.rows[0].len == 0 {
                 self.rows.clear();
             }
-            self.dirty = true;
+            self.refresh_dirty();
             self.coalesce_insert_pos = None;
             true
         } else {
@@ -1338,7 +1526,10 @@ impl Buffer {
         }
         self.record_snapshot(cx, cy);
         self.rows.remove(cy);
-        self.dirty = true;
+        if self.rows.len() == 1 && self.rows[0].len == 0 {
+            self.rows.clear();
+        }
+        self.refresh_dirty();
         if self.rows.is_empty() {
             Some((0, 0))
         } else {
@@ -1415,7 +1606,6 @@ impl Buffer {
                 for _ in 0..count {
                     row_mut.delete_char(s_col);
                 }
-                self.dirty = true;
             }
         } else {
             let tail = {
@@ -1426,12 +1616,12 @@ impl Buffer {
             let _ = start_mut.split(s_col);
             start_mut.append(&tail);
             self.rows.drain((s_row + 1)..=e_row);
-            self.dirty = true;
         }
 
         if self.rows.len() == 1 && self.rows[0].len == 0 {
             self.rows.clear();
         }
+        self.refresh_dirty();
         self.coalesce_insert_pos = None;
         Position::new(s_row, s_col)
     }
@@ -1473,7 +1663,7 @@ impl Buffer {
                 row_mut.insert_char(cur_cx, c);
                 cur_cx += 1;
             }
-            self.dirty = true;
+            self.refresh_dirty();
             self.coalesce_insert_pos = None;
             return (cur_cx, cy);
         }
@@ -1497,7 +1687,7 @@ impl Buffer {
         last_row.append(&tail);
         self.rows.insert(insert_at, Arc::new(last_row));
 
-        self.dirty = true;
+        self.refresh_dirty();
         self.coalesce_insert_pos = None;
         (final_cx, insert_at)
     }
@@ -1549,7 +1739,7 @@ impl Buffer {
                 new_cursor_cx += added_len;
             }
         }
-        self.dirty = true;
+        self.refresh_dirty();
         new_cursor_cx
     }
 
@@ -1607,7 +1797,7 @@ impl Buffer {
         if self.rows.len() == 1 && self.rows[0].len == 0 {
             self.rows.clear();
         }
-        self.dirty = true;
+        self.refresh_dirty();
         new_cursor_cx
     }
 
@@ -1625,7 +1815,7 @@ impl Buffer {
         self.record_snapshot(cursor_cx, cursor_cy);
         let above = self.rows.remove(start_row - 1);
         self.rows.insert(end_row, above);
-        self.dirty = true;
+        self.refresh_dirty();
         true
     }
 
@@ -1643,7 +1833,7 @@ impl Buffer {
         self.record_snapshot(cursor_cx, cursor_cy);
         let below = self.rows.remove(end_row + 1);
         self.rows.insert(start_row, below);
-        self.dirty = true;
+        self.refresh_dirty();
         true
     }
 
@@ -1672,16 +1862,62 @@ impl Buffer {
         data
     }
 
+    fn backup_file_path_for(filename: &str) -> Option<std::path::PathBuf> {
+        let base_dir = crate::config::Config::primary_config_path()
+            .parent()
+            .map(|d| d.join("backups"))
+            .unwrap_or_else(|| std::env::temp_dir().join("omo-backups"));
+        let canonical =
+            fs::canonicalize(filename).unwrap_or_else(|_| std::path::PathBuf::from(filename));
+        let sanitized: String = canonical
+            .to_string_lossy()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '%'
+                }
+            })
+            .collect();
+        if sanitized.is_empty() {
+            return None;
+        }
+        Some(base_dir.join(sanitized))
+    }
+
+    /// Writes an emergency backup of the buffer to `~/.config/omo/backups/` (like `micro`)
+    /// when saving fails or is interrupted, returning the backup path if written.
+    pub fn write_emergency_backup(&self, filename: &str) -> Option<String> {
+        if !self.dirty {
+            return None;
+        }
+        let backup_path = Self::backup_file_path_for(filename)?;
+        let parent = backup_path.parent()?;
+        fs::create_dir_all(parent).ok()?;
+        let data = self.serialized_bytes();
+        fs::write(&backup_path, data).ok()?;
+        Some(backup_path.to_string_lossy().into_owned())
+    }
+
+    fn remove_emergency_backup(filename: &str) {
+        if let Some(backup_path) = Self::backup_file_path_for(filename) {
+            let _ = fs::remove_file(backup_path);
+        }
+    }
+
     fn mark_saved(&mut self, filename: String) {
+        Self::remove_emergency_backup(&filename);
         self.read_only = detect_file_read_only(&filename);
         self.filename = Some(filename);
+        self.saved_rows = self.rows.clone();
         self.dirty = false;
         self.coalesce_insert_pos = None;
         for snap in &mut self.undo_stack {
-            snap.dirty = true;
+            snap.dirty = !Self::rows_match(&snap.rows, &self.saved_rows);
         }
         for snap in &mut self.redo_stack {
-            snap.dirty = true;
+            snap.dirty = !Self::rows_match(&snap.rows, &self.saved_rows);
         }
     }
 
@@ -1712,7 +1948,7 @@ impl Buffer {
             .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(data.as_bytes())?;
+            let _ = stdin.write_all(data.as_bytes());
         }
         let output = child.wait_with_output()?;
         if !output.status.success() {
@@ -1928,6 +2164,19 @@ mod tests {
         assert_eq!(redone, Some((4, 0)));
         assert_eq!(buf.contents(), "abc!");
         assert!(buf.dirty);
+
+        // Manually deleting the added character restores original content and clears dirty
+        buf.delete_char(4, 0);
+        assert_eq!(buf.contents(), "abc");
+        assert!(!buf.dirty);
+
+        // Typing a character in a new empty buffer and deleting it clears dirty
+        let mut empty = Buffer::new();
+        empty.insert_char(0, 0, 'x');
+        assert!(empty.dirty);
+        empty.delete_char(1, 0);
+        assert!(empty.is_empty());
+        assert!(!empty.dirty);
     }
 
     #[test]

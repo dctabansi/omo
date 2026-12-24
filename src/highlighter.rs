@@ -428,6 +428,225 @@ const SEARCH_MATCH_FG_DARK: (u8, u8, u8) = (223, 225, 229);
 const SEARCH_MATCH_BG_LIGHT: (u8, u8, u8) = (252, 218, 130);
 const SEARCH_MATCH_FG_LIGHT: (u8, u8, u8) = (8, 8, 8);
 
+const CONTRAST_DARK_TMTHEME_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>name</key>
+    <string>contrast-dark</string>
+    <key>settings</key>
+    <array>
+        <dict>
+            <key>settings</key>
+            <dict>
+                <key>background</key>
+                <string>#000000</string>
+                <key>foreground</key>
+                <string>#FFFFFF</string>
+                <key>caret</key>
+                <string>#FFFFFF</string>
+                <key>selection</key>
+                <string>#005CE6</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Comment</string>
+            <key>scope</key>
+            <string>comment, comment.block.documentation, comment.line.documentation</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#B0B6C2</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>String &amp; Regex</string>
+            <key>scope</key>
+            <string>string, string.regexp, markup.raw</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#5EFF8E</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Number</string>
+            <key>scope</key>
+            <string>constant.numeric</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#00F0FF</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Constant &amp; Property</string>
+            <key>scope</key>
+            <string>constant.character, constant.other, variable.other.constant, variable.other.member, variable.other.property, support.type.property-name, meta.mapping.key</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#FF75E6</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Keyword, Storage, &amp; Boolean</string>
+            <key>scope</key>
+            <string>keyword, keyword.control, storage.type, storage.modifier, constant.language, constant.character.escape, support.type.primitive, variable.language</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#FF9E3B</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Function &amp; Method</string>
+            <key>scope</key>
+            <string>entity.name.function, support.function, variable.function</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#4DC4FF</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Type, Struct, Trait, &amp; Macro</string>
+            <key>scope</key>
+            <string>entity.name.type, entity.name.struct, entity.name.enum, entity.name.trait, support.type, support.class, support.macro, entity.name.macro, meta.annotation, entity.other.attribute-name, entity.name.tag, markup.heading, entity.name.section</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#FFE14D</string>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>
+"#;
+
+const CONTRAST_LIGHT_TMTHEME_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>name</key>
+    <string>contrast-light</string>
+    <key>settings</key>
+    <array>
+        <dict>
+            <key>settings</key>
+            <dict>
+                <key>background</key>
+                <string>#FFFFFF</string>
+                <key>foreground</key>
+                <string>#000000</string>
+                <key>caret</key>
+                <string>#000000</string>
+                <key>selection</key>
+                <string>#73B4FF</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Comment</string>
+            <key>scope</key>
+            <string>comment, comment.block.documentation, comment.line.documentation</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#4A4A4A</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>String &amp; Regex</string>
+            <key>scope</key>
+            <string>string, string.regexp, markup.raw</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#005A00</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Number</string>
+            <key>scope</key>
+            <string>constant.numeric</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#002DB3</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Constant &amp; Property</string>
+            <key>scope</key>
+            <string>constant.character, constant.other, variable.other.constant, variable.other.member, variable.other.property, support.type.property-name, meta.mapping.key, markup.heading, entity.name.section</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#7A007A</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Keyword, Storage, &amp; Boolean</string>
+            <key>scope</key>
+            <string>keyword, keyword.control, storage.type, storage.modifier, constant.language, constant.character.escape, support.type.primitive, variable.language, entity.name.tag</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#0000A8</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Function &amp; Method</string>
+            <key>scope</key>
+            <string>entity.name.function, support.function, variable.function</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#004D40</string>
+            </dict>
+        </dict>
+        <dict>
+            <key>name</key>
+            <string>Type, Struct, Trait, &amp; Macro</string>
+            <key>scope</key>
+            <string>entity.name.type, entity.name.struct, entity.name.enum, entity.name.trait, support.type, support.class, support.macro, entity.name.macro, meta.annotation, entity.other.attribute-name</string>
+            <key>settings</key>
+            <dict>
+                <key>foreground</key>
+                <string>#7A2E00</string>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>
+"#;
+
+/// Returns `true` when running inside the 16-color Linux virtual console (`TERM=linux`)
+/// or a basic VT (`TERM=dumb` / `TERM=vt100`).
+pub fn is_linux_console() -> bool {
+    env::var("TERM")
+        .map(|t| {
+            matches!(
+                t.trim().to_ascii_lowercase().as_str(),
+                "linux" | "dumb" | "vt100"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Returns `true` if `rgb` has a bright/light relative luminance ($Y > 0.5$).
 pub fn is_rgb_light(rgb: (u8, u8, u8)) -> bool {
     let luma = 2126 * u32::from(rgb.0) + 7152 * u32::from(rgb.1) + 722 * u32::from(rgb.2);
@@ -495,13 +714,21 @@ pub fn detect_terminal_light_background() -> bool {
     false
 }
 
+/// Returns `true` when `syntax_theme` requests the high-contrast accessibility palette.
+pub fn resolve_is_high_contrast(syntax_theme: &str) -> bool {
+    matches!(
+        syntax_theme.trim().to_ascii_lowercase().as_str(),
+        "contrast" | "high-contrast" | "hc" | "contrast-dark" | "contrast-light" | "contrast-lite"
+    )
+}
+
 /// Resolves whether the editor should use the light appearance palette given `syntax_theme`
 /// and an optional explicit `background` RGB override.
 pub fn resolve_is_light_mode(syntax_theme: &str, explicit_bg: Option<(u8, u8, u8)>) -> bool {
     let norm = syntax_theme.trim().to_ascii_lowercase();
     match norm.as_str() {
-        "light" | "lite" => true,
-        "dark" | "raven" => false,
+        "light" | "lite" | "contrast-light" | "contrast-lite" => true,
+        "dark" | "raven" | "contrast-dark" => false,
         _ => {
             if let Some(bg) = explicit_bg {
                 is_rgb_light(bg)
@@ -549,6 +776,7 @@ pub struct Highlighter {
     theme_set: ThemeSet,
     active_theme: Option<String>,
     is_light: bool,
+    is_contrast: bool,
 }
 
 impl Default for Highlighter {
@@ -559,12 +787,12 @@ impl Default for Highlighter {
 
 impl Highlighter {
     /// Initializes the syntax and theme sets for `theme_name` (`"auto"`, `"dark"`/`"raven"`,
-    /// `"light"`/`"lite"`, or `"none"`).
+    /// `"light"`/`"lite"`, `"contrast"`, or `"none"`).
     pub fn new(theme_name: &str) -> Self {
         Self::with_background(theme_name, None)
     }
 
-    /// Initializes the syntax and theme sets, using `explicit_bg` (if present) when resolving `"auto"`.
+    /// Initializes the syntax and theme sets, using `explicit_bg` (if present) when resolving `"auto"` or `"contrast"`.
     pub fn with_background(theme_name: &str, explicit_bg: Option<(u8, u8, u8)>) -> Self {
         let syntax_set = SyntaxSet::load_defaults_newlines();
         let mut theme_set = ThemeSet::load_defaults();
@@ -580,13 +808,36 @@ impl Highlighter {
                 .insert("light".to_string(), light_theme.clone());
             theme_set.themes.insert("lite".to_string(), light_theme);
         }
+        if let Ok(contrast_dark) =
+            ThemeSet::load_from_reader(&mut Cursor::new(CONTRAST_DARK_TMTHEME_XML))
+        {
+            theme_set
+                .themes
+                .insert("contrast-dark".to_string(), contrast_dark);
+        }
+        if let Ok(contrast_light) =
+            ThemeSet::load_from_reader(&mut Cursor::new(CONTRAST_LIGHT_TMTHEME_XML))
+        {
+            theme_set
+                .themes
+                .insert("contrast-light".to_string(), contrast_light);
+        }
 
         let is_light = resolve_is_light_mode(theme_name, explicit_bg);
+        let is_contrast = resolve_is_high_contrast(theme_name);
         let trimmed = theme_name.trim();
         let norm = trimmed.to_ascii_lowercase();
 
         let active_theme = match norm.as_str() {
             "none" => None,
+            _ if is_contrast => Some(
+                if is_light {
+                    "contrast-light"
+                } else {
+                    "contrast-dark"
+                }
+                .to_string(),
+            ),
             "auto" | "" => Some(if is_light { "light" } else { "dark" }.to_string()),
             "dark" | "raven" => Some("dark".to_string()),
             "light" | "lite" => Some("light".to_string()),
@@ -599,6 +850,7 @@ impl Highlighter {
             theme_set,
             active_theme,
             is_light,
+            is_contrast,
         }
     }
 
@@ -611,6 +863,11 @@ impl Highlighter {
     #[allow(dead_code)]
     pub fn is_light(&self) -> bool {
         self.is_light
+    }
+
+    /// Returns `true` when the high-contrast accessibility palette is active.
+    pub fn is_contrast(&self) -> bool {
+        self.is_contrast
     }
 
     fn current_theme(&self) -> &Theme {
@@ -698,7 +955,25 @@ impl Highlighter {
         let chars: Vec<char> = line.chars().collect();
         let mut colors = vec![None; chars.len()];
         let (comment_color, header_color, key_color, string_color, number_color, bool_color) =
-            if self.is_light {
+            if self.is_contrast && self.is_light {
+                (
+                    Some((74, 74, 74)),
+                    Some((122, 0, 122)),
+                    Some((122, 0, 122)),
+                    Some((0, 90, 0)),
+                    Some((0, 45, 179)),
+                    Some((0, 0, 168)),
+                )
+            } else if self.is_contrast {
+                (
+                    Some((176, 182, 194)),
+                    Some((255, 225, 77)),
+                    Some((255, 117, 230)),
+                    Some((94, 255, 142)),
+                    Some((0, 240, 255)),
+                    Some((255, 158, 59)),
+                )
+            } else if self.is_light {
                 (
                     Some((140, 140, 140)),
                     Some((135, 16, 148)),
@@ -747,37 +1022,59 @@ impl Highlighter {
         let mut in_single = false;
         let mut in_double = false;
         let mut escape = false;
-        let mut seen_eq = false;
+        let mut expecting_key = true;
+        let mut brace_depth = 0usize;
+        let mut bracket_depth = 0usize;
 
         let mut i = trimmed_start;
         while i < chars.len() {
             let c = chars[i];
             if escape {
-                colors[i] = string_color;
+                colors[i] = if expecting_key {
+                    key_color
+                } else {
+                    string_color
+                };
                 escape = false;
                 i += 1;
                 continue;
             }
             if in_double && c == '\\' {
-                colors[i] = string_color;
+                colors[i] = if expecting_key {
+                    key_color
+                } else {
+                    string_color
+                };
                 escape = true;
                 i += 1;
                 continue;
             }
             if c == '\'' && !in_double {
                 in_single = !in_single;
-                colors[i] = if seen_eq { string_color } else { key_color };
+                colors[i] = if expecting_key {
+                    key_color
+                } else {
+                    string_color
+                };
                 i += 1;
                 continue;
             }
             if c == '"' && !in_single {
                 in_double = !in_double;
-                colors[i] = if seen_eq { string_color } else { key_color };
+                colors[i] = if expecting_key {
+                    key_color
+                } else {
+                    string_color
+                };
                 i += 1;
                 continue;
             }
             if in_single || in_double {
-                colors[i] = if seen_eq { string_color } else { key_color };
+                colors[i] = if expecting_key {
+                    key_color
+                } else {
+                    string_color
+                };
                 i += 1;
                 continue;
             }
@@ -787,20 +1084,79 @@ impl Highlighter {
                 }
                 break;
             }
-            if c == '=' && !seen_eq {
-                seen_eq = true;
+            if c == '=' {
+                expecting_key = false;
                 i += 1;
                 continue;
             }
-            if !seen_eq {
-                if !c.is_whitespace() {
-                    colors[i] = key_color;
-                }
-            } else if c.is_ascii_digit() {
-                colors[i] = number_color;
-            } else if matches!(c, 't' | 'r' | 'u' | 'e' | 'f' | 'a' | 'l' | 's') {
-                colors[i] = bool_color;
+            if c == '{' {
+                brace_depth += 1;
+                expecting_key = true;
+                i += 1;
+                continue;
             }
+            if c == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+                expecting_key = false;
+                i += 1;
+                continue;
+            }
+            if c == '[' {
+                bracket_depth += 1;
+                expecting_key = false;
+                i += 1;
+                continue;
+            }
+            if c == ']' {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if c == ',' {
+                if brace_depth > 0 && bracket_depth == 0 {
+                    expecting_key = true;
+                }
+                i += 1;
+                continue;
+            }
+            if c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if expecting_key {
+                colors[i] = key_color;
+                i += 1;
+                continue;
+            }
+
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | ':') {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '_' | '-' | '+' | '.' | ':'))
+                {
+                    i += 1;
+                }
+                let token: String = chars[start..i].iter().collect();
+                let token_color = if token == "true" || token == "false" {
+                    bool_color
+                } else if chars[start].is_ascii_digit()
+                    || (matches!(chars[start], '+' | '-')
+                        && i > start + 1
+                        && chars[start + 1].is_ascii_digit())
+                {
+                    number_color
+                } else {
+                    None
+                };
+                if let Some(col) = token_color {
+                    for slot in &mut colors[start..i] {
+                        *slot = Some(col);
+                    }
+                }
+                continue;
+            }
+
             i += 1;
         }
 
@@ -1032,6 +1388,21 @@ mod tests {
 
         let toml_colors = hl.highlight_line_tokens("TOML", "tab_width = 4 # comment");
         assert!(toml_colors.iter().any(Option::is_some));
+
+        // Inline table keys (`tab_width`, `expand_tabs`) must be highlighted uniformly as keys,
+        // not partially colored as boolean characters
+        let inline_toml =
+            hl.highlight_line_tokens("TOML", "bash = { tab_width = 4, expand_tabs = true }");
+        let tab_width_slice = &inline_toml[9..18];
+        assert!(tab_width_slice.iter().all(|&c| c == Some((199, 125, 187))));
+        let expand_tabs_slice = &inline_toml[24..35];
+        assert!(
+            expand_tabs_slice
+                .iter()
+                .all(|&c| c == Some((199, 125, 187)))
+        );
+        let true_slice = &inline_toml[38..42];
+        assert!(true_slice.iter().all(|&c| c == Some((207, 142, 109))));
 
         let light_hl = Highlighter::new("light");
         let light_rust = light_hl.highlight_line_tokens("Rust", "fn main() { let x = \"hi\"; }");

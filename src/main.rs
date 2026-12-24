@@ -117,8 +117,13 @@ fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let filename = match parse_cli_args(&args)? {
         CliAction::PrintHelp => {
+            let logo = if highlighter::is_linux_console() {
+                "         ┌────┐ ┌──┐ ┌──┐ ┌────┐\n         │    ├─┤  └─┘  ├─┤    │\n         └────┴─┘       └─┴────┘"
+            } else {
+                "         ╭────╮ ╭──╮ ╭──╮ ╭────╮\n         │ ◯  ├─┤  ╰─╯  ├─┤ ◯  │\n         ╰────┴─╯       ╰─┴────╯"
+            };
             println!(
-                "omo {} — One Mode Only terminal text editor\n\nUsage:\n  omo [FILE]\n\nOptions:\n  -c, --config             Open configuration file in omo\n  -d, --default            Restore default configuration (with confirmation)\n  -e, --export [FILE.toml] Export active configuration to a TOML file\n  -i, --import <FILE.toml> Import configuration from a TOML file (with confirmation)\n  -h, --help               Print help\n  -v, --version            Print version",
+                "{logo}\n  omo {} — One Mode Only terminal text editor\n\nUsage:\n  omo [FILE]\n\nOptions:\n  -c, --config             Open configuration file in omo\n  -d, --default            Restore default configuration (with confirmation)\n  -e, --export [FILE.toml] Export active configuration to a TOML file\n  -i, --import <FILE.toml> Import configuration from a TOML file (with confirmation)\n  -h, --help               Print help\n  -v, --version            Print version",
                 env!("CARGO_PKG_VERSION")
             );
             return Ok(());

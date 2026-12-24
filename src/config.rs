@@ -13,7 +13,9 @@ tab_width = 4
 expand_tabs = true
 auto_indent = true
 auto_pairs = true
-# Syntax theme: "auto", "dark" (or "raven"), "light" (or "lite"), or "none"
+soft_wrap = false
+invert_horizontal_scroll = false
+# Syntax theme: "auto", "dark" (or "raven"), "light" (or "lite"), "contrast", or "none"
 syntax_theme = "auto"
 show_welcome = true
 show_tab_line = true
@@ -80,6 +82,9 @@ zsh         = { tab_width = 4, expand_tabs = true }
 "alt+v"            = "paste"
 "ctrl+a"           = "select_all"
 "alt+a"            = "select_all"
+"ctrl+u"           = "cycle_case"
+"alt+u"            = "cycle_case"
+"alt+w"            = "toggle_wrap"
 "ctrl+d"           = "duplicate_line"
 "alt+d"            = "duplicate_line"
 "ctrl+shift+d"     = "delete_line"
@@ -159,8 +164,59 @@ fn default_auto_pairs() -> bool {
     true
 }
 
+fn default_soft_wrap() -> bool {
+    false
+}
+
+fn default_invert_horizontal_scroll() -> bool {
+    false
+}
+
 fn default_syntax_theme() -> String {
     "auto".to_string()
+}
+
+pub fn is_valid_syntax_theme(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "auto"
+            | "dark"
+            | "raven"
+            | "light"
+            | "lite"
+            | "contrast"
+            | "high-contrast"
+            | "hc"
+            | "contrast-dark"
+            | "contrast-light"
+            | "contrast-lite"
+            | "none"
+    ) || matches!(
+        trimmed,
+        "base16-ocean.dark"
+            | "base16-eighties.dark"
+            | "base16-mocha.dark"
+            | "base16-ocean.light"
+            | "InspiredGitHub"
+            | "Solarized (dark)"
+            | "Solarized (light)"
+    )
+}
+
+fn deserialize_syntax_theme<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    if !is_valid_syntax_theme(&raw) {
+        return Err(serde::de::Error::custom(format!(
+            "unknown syntax_theme '{}' (expected auto, dark, light, contrast, or none)",
+            raw.trim()
+        )));
+    }
+    Ok(raw)
 }
 
 fn default_show_welcome() -> bool {
@@ -172,7 +228,7 @@ fn default_show_tab_line() -> bool {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct FileTypeConfig {
     #[serde(
         default,
@@ -184,6 +240,8 @@ pub struct FileTypeConfig {
     pub expand_tabs: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_pairs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soft_wrap: Option<bool>,
 }
 
 fn serialize_sorted_map<S, V>(map: &HashMap<String, V>, serializer: S) -> Result<S::Ok, S::Error>
@@ -233,7 +291,7 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     #[serde(
         default = "default_tab_width",
@@ -246,7 +304,14 @@ pub struct Config {
     pub auto_indent: bool,
     #[serde(default = "default_auto_pairs")]
     pub auto_pairs: bool,
-    #[serde(default = "default_syntax_theme")]
+    #[serde(default = "default_soft_wrap")]
+    pub soft_wrap: bool,
+    #[serde(default = "default_invert_horizontal_scroll")]
+    pub invert_horizontal_scroll: bool,
+    #[serde(
+        default = "default_syntax_theme",
+        deserialize_with = "deserialize_syntax_theme"
+    )]
     pub syntax_theme: String,
     #[serde(default = "default_show_welcome")]
     pub show_welcome: bool,
@@ -268,7 +333,7 @@ pub struct Config {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<(u8, u8, u8)>,
@@ -296,8 +361,45 @@ impl ThemeConfig {
     /// Fills in any unset (`None`) UI palette entries using either the light (JetBrains Islands Light)
     /// or dark (Raven) defaults, while leaving background fields unset (`None`) unless explicitly
     /// configured so the terminal's native or semi-transparent background is preserved across all zones.
+    #[allow(dead_code)]
     pub fn resolve(&self, is_light: bool) -> Self {
-        if is_light {
+        self.resolve_with_contrast(is_light, false)
+    }
+
+    /// Fills in any unset (`None`) UI palette entries using the active appearance (`is_light`)
+    /// and contrast mode (`is_contrast`), while keeping background fields unset (`None`) unless
+    /// explicitly configured so the terminal's native or semi-transparent background is preserved.
+    pub fn resolve_with_contrast(&self, is_light: bool, is_contrast: bool) -> Self {
+        if crate::highlighter::is_linux_console() {
+            return self.clone();
+        }
+        if is_contrast && is_light {
+            Self {
+                background: self.background,
+                foreground: self.foreground.or(Some((0, 0, 0))),
+                status_bg: self.status_bg,
+                status_fg: self.status_fg.or(Some((0, 0, 0))),
+                tab_bg: self.tab_bg,
+                tab_fg: self.tab_fg.or(Some((0, 0, 0))),
+                gutter_bg: self.gutter_bg,
+                gutter_fg: self.gutter_fg.or(Some((51, 51, 51))),
+                selection_bg: self.selection_bg.or(Some((115, 180, 255))),
+                selection_fg: self.selection_fg.or(Some((0, 0, 0))),
+            }
+        } else if is_contrast {
+            Self {
+                background: self.background,
+                foreground: self.foreground.or(Some((255, 255, 255))),
+                status_bg: self.status_bg,
+                status_fg: self.status_fg.or(Some((255, 255, 255))),
+                tab_bg: self.tab_bg,
+                tab_fg: self.tab_fg.or(Some((255, 255, 255))),
+                gutter_bg: self.gutter_bg,
+                gutter_fg: self.gutter_fg.or(Some((192, 196, 204))),
+                selection_bg: self.selection_bg.or(Some((0, 92, 230))),
+                selection_fg: self.selection_fg.or(Some((255, 255, 255))),
+            }
+        } else if is_light {
             Self {
                 background: self.background,
                 foreground: self.foreground.or(Some((8, 8, 8))),
@@ -339,6 +441,7 @@ pub enum Action {
     Cut,
     Paste,
     SelectAll,
+    CycleCase,
     DuplicateLine,
     DeleteLine,
     MoveLineUp,
@@ -353,6 +456,7 @@ pub enum Action {
     DeleteWordRight,
     GotoLine,
     ToggleHelp,
+    ToggleWrap,
 }
 
 pub fn default_filetypes() -> HashMap<String, FileTypeConfig> {
@@ -361,6 +465,7 @@ pub fn default_filetypes() -> HashMap<String, FileTypeConfig> {
         tab_width: Some(2),
         expand_tabs: Some(true),
         auto_pairs: None,
+        soft_wrap: None,
     };
     for ext in [
         "yaml", "yml", "json", "jsonc", "toml", "html", "htm", "xml", "svg", "css", "scss", "js",
@@ -373,6 +478,7 @@ pub fn default_filetypes() -> HashMap<String, FileTypeConfig> {
         tab_width: Some(4),
         expand_tabs: Some(true),
         auto_pairs: None,
+        soft_wrap: None,
     };
     for ext in [
         "rs", "py", "java", "kt", "kts", "c", "h", "cpp", "hpp", "cc", "sh", "bash", "zsh",
@@ -385,6 +491,7 @@ pub fn default_filetypes() -> HashMap<String, FileTypeConfig> {
         tab_width: Some(4),
         expand_tabs: Some(false),
         auto_pairs: None,
+        soft_wrap: None,
     };
     for ext in ["makefile", "gnumakefile", "mk", "go"] {
         map.insert(ext.to_string(), hard_tab);
@@ -429,6 +536,9 @@ where
         if v.auto_pairs.is_some() {
             entry.auto_pairs = v.auto_pairs;
         }
+        if v.soft_wrap.is_some() {
+            entry.soft_wrap = v.soft_wrap;
+        }
     }
     Ok(merged)
 }
@@ -456,6 +566,8 @@ pub fn default_keys() -> HashMap<String, Vec<Action>> {
     bind("alt+v", Action::Paste);
     bind("ctrl+a", Action::SelectAll);
     bind("alt+a", Action::SelectAll);
+    bind("ctrl+u", Action::CycleCase);
+    bind("alt+u", Action::CycleCase);
     bind("ctrl+f", Action::Find);
     bind("alt+f", Action::Find);
     bind("f3", Action::Find);
@@ -487,6 +599,7 @@ pub fn default_keys() -> HashMap<String, Vec<Action>> {
     bind("alt+g", Action::GotoLine);
     bind("f1", Action::ToggleHelp);
     bind("alt+h", Action::ToggleHelp);
+    bind("alt+w", Action::ToggleWrap);
     keys
 }
 
@@ -501,6 +614,10 @@ fn normalize_key_descriptor(raw: &str) -> String {
         match lower.as_str() {
             "ctrl" | "control" => has_ctrl = true,
             "alt" => has_alt = true,
+            "altgr" | "alt_gr" => {
+                has_ctrl = true;
+                has_alt = true;
+            }
             "shift" => has_shift = true,
             other if !other.is_empty() => key_part = other.to_string(),
             _ => {}
@@ -599,6 +716,8 @@ impl Default for Config {
             expand_tabs: true,
             auto_indent: true,
             auto_pairs: true,
+            soft_wrap: false,
+            invert_horizontal_scroll: false,
             syntax_theme: default_syntax_theme(),
             show_welcome: true,
             show_tab_line: true,
@@ -716,6 +835,34 @@ impl Config {
         self.resolve_filetype_config(filename).2
     }
 
+    /// Resolves whether `soft_wrap` is enabled for the given `filename`.
+    pub fn resolve_soft_wrap(&self, filename: Option<&str>) -> bool {
+        if let Some(name) = filename {
+            let path = Path::new(name);
+            let base_lower = path
+                .file_name()
+                .and_then(|b| b.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            let ext_key = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(normalize_filetype_key);
+            if let Some(base) = base_lower.as_deref()
+                && let Some(ft) = self.filetypes.get(base)
+                && let Some(sw) = ft.soft_wrap
+            {
+                return sw;
+            }
+            if let Some(ext) = ext_key.as_deref()
+                && let Some(ft) = self.filetypes.get(ext)
+                && let Some(sw) = ft.soft_wrap
+            {
+                return sw;
+            }
+        }
+        self.soft_wrap
+    }
+
     /// Resolves candidate configuration file paths across Unix and Windows environments
     /// (`$OMO_CONFIG`, `$XDG_CONFIG_HOME/omo/config.toml`, `~/.config/omo/config.toml`,
     /// `%USERPROFILE%\.config\omo\config.toml`, and `%APPDATA%\omo\config.toml`).
@@ -788,7 +935,7 @@ impl Config {
     }
 
     /// Attempts to read the user's configuration from disk, returning the active `Config`
-    /// along with a warning message if a config file existed but failed to read or parse.
+    /// along with a concise warning message if a config file existed but failed to read or parse.
     pub fn load_with_warning() -> (Self, Option<String>) {
         let mut first_warning = None;
         for path in Self::config_paths() {
@@ -797,21 +944,39 @@ impl Config {
                     Ok(config) => return (config, None),
                     Err(err) => {
                         if first_warning.is_none() {
-                            first_warning =
-                                Some(format!("Config error in {}: {err}", path.display()));
+                            first_warning = Some(Self::format_config_error(&contents, &err));
                         }
                     }
                 },
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => {
                     if first_warning.is_none() {
-                        first_warning =
-                            Some(format!("Config read error in {}: {err}", path.display()));
+                        first_warning = Some(format!("Config read error: {err} (using defaults)"));
                     }
                 }
             }
         }
         (Self::default(), first_warning)
+    }
+
+    fn format_config_error(contents: &str, err: &toml::de::Error) -> String {
+        let msg = err
+            .message()
+            .lines()
+            .next()
+            .unwrap_or("invalid syntax")
+            .trim();
+        if let Some(span) = err.span() {
+            let prefix = &contents[..span.start.min(contents.len())];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = prefix
+                .rsplit('\n')
+                .next()
+                .map_or(1, |s| s.chars().count() + 1);
+            format!("Config error (Ln {line}, Col {col}): {msg} (using defaults)")
+        } else {
+            format!("Config error: {msg} (using defaults)")
+        }
     }
 
     /// Resolves a `KeyEvent` into a configured slice of `Action`s, if bound.
@@ -1216,8 +1381,18 @@ status_fg = [186, 194, 222]
     #[test]
     fn invalid_toml_returns_err_allowing_default_fallback() {
         let bad_toml = "this is not = [valid toml";
+        let err = Config::from_toml_str(bad_toml).unwrap_err();
+        let warning = Config::format_config_error(bad_toml, &err);
+        assert!(warning.starts_with("Config error (Ln 1, Col "));
+        assert!(warning.ends_with("(using defaults)"));
+        assert!(!warning.contains('\n'));
         let parsed = Config::from_toml_str(bad_toml).unwrap_or_default();
         assert_eq!(parsed, Config::default());
+
+        let bad_theme = "syntax_theme = \"decepticon\"\n";
+        let theme_err = Config::from_toml_str(bad_theme).unwrap_err();
+        let theme_warn = Config::format_config_error(bad_theme, &theme_err);
+        assert!(theme_warn.contains("unknown syntax_theme 'decepticon'"));
     }
 
     #[test]

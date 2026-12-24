@@ -52,6 +52,9 @@ impl Terminal {
 
     /// Temporarily restores the terminal to normal cooked mode on the main screen to run an
     /// interactive subprocess (such as `sudo -v`), then re-enters raw mode and the alternate screen.
+    /// While suspended on Unix, `SIGINT` and `SIGQUIT` are ignored in the parent editor process
+    /// (matching POSIX `system(3)` / `micro`) so pressing `Ctrl+C` at a `sudo` password prompt
+    /// cancels only `sudo` and returns cleanly to the editor instead of killing `omo`.
     pub fn with_suspended<F, R>(f: F) -> Result<R>
     where
         F: FnOnce() -> Result<R>,
@@ -66,7 +69,33 @@ impl Terminal {
         let _ = execute!(stdout(), ResetColor, cursor::Show, LeaveAlternateScreen);
         let _ = disable_raw_mode();
 
+        #[cfg(unix)]
+        let prev_signals = {
+            const SIGINT: i32 = 2;
+            const SIGQUIT: i32 = 3;
+            const SIG_IGN: usize = 1;
+            unsafe extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            // SAFETY: Setting SIGINT and SIGQUIT to SIG_IGN while waiting for a synchronous
+            // child process is standard POSIX signal disposition management.
+            unsafe { (signal(SIGINT, SIG_IGN), signal(SIGQUIT, SIG_IGN)) }
+        };
+
         let result = f();
+
+        #[cfg(unix)]
+        {
+            const SIGINT: i32 = 2;
+            const SIGQUIT: i32 = 3;
+            unsafe extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            unsafe {
+                let _ = signal(SIGINT, prev_signals.0);
+                let _ = signal(SIGQUIT, prev_signals.1);
+            }
+        }
 
         enable_raw_mode()?;
         let _ = execute!(

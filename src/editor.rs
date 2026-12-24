@@ -77,6 +77,7 @@ fn matching_closing_delimiter(c: char) -> Option<char> {
         '(' => Some(')'),
         '{' => Some('}'),
         '[' => Some(']'),
+        '<' => Some('>'),
         '"' => Some('"'),
         '\'' => Some('\''),
         '`' => Some('`'),
@@ -85,14 +86,77 @@ fn matching_closing_delimiter(c: char) -> Option<char> {
 }
 
 fn is_closing_delimiter(c: char) -> bool {
-    matches!(c, ')' | '}' | ']' | '"' | '\'' | '`')
+    matches!(c, ')' | '}' | ']' | '>' | '"' | '\'' | '`')
 }
 
 fn is_matching_empty_pair(left: char, right: char) -> bool {
     matches!(
         (left, right),
-        ('(', ')') | ('{', '}') | ('[', ']') | ('"', '"') | ('\'', '\'') | ('`', '`')
+        ('(', ')') | ('{', '}') | ('[', ']') | ('<', '>') | ('"', '"') | ('\'', '\'') | ('`', '`')
     )
+}
+
+fn is_printable_text_input(c: char, modifiers: KeyModifiers) -> bool {
+    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return true;
+    }
+    // Windows / WSL AltGr sends CONTROL | ALT alongside the composed symbol or non-ASCII character
+    modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !c.is_ascii_alphabetic()
+        && !c.is_control()
+}
+
+fn to_title_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut new_word = true;
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            if new_word {
+                for u in c.to_uppercase() {
+                    out.push(u);
+                }
+                new_word = false;
+            } else {
+                for l in c.to_lowercase() {
+                    out.push(l);
+                }
+            }
+        } else {
+            new_word = c != '\'' && c != '’';
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn adapt_box_for_console(lines: Vec<String>) -> Vec<String> {
+    if !crate::highlighter::is_linux_console() {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .map(|l| {
+            l.replace('╭', "┌")
+                .replace('╮', "┐")
+                .replace('╰', "└")
+                .replace('╯', "┘")
+                .replace('◯', " ")
+        })
+        .collect()
+}
+
+fn cycle_text_case(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let upper = s.to_uppercase();
+    let title = to_title_case(s);
+
+    if s == upper {
+        lower
+    } else if s == lower {
+        if title != lower { title } else { upper }
+    } else {
+        upper
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +174,7 @@ pub enum EditorCommand {
 
 const DOUBLE_CLICK_MS: u128 = 450;
 const MOUSE_SCROLL_LINES: usize = 3;
+const MOUSE_H_SCROLL_COLS: usize = 6;
 
 pub struct Editor {
     should_quit: bool,
@@ -120,6 +185,7 @@ pub struct Editor {
     pub highlighter: Highlighter,
     pub show_welcome: bool,
     pub show_help: bool,
+    pub soft_wrap: bool,
     last_click: Option<(Instant, Position, u8)>,
     pub viewport_scrolled_by_mouse: bool,
     cx: usize,
@@ -131,6 +197,8 @@ pub struct Editor {
     quit_confirm_pending: bool,
     pub status_message: Option<String>,
     pub prompt: PromptState,
+    pub last_search_query: String,
+    pub last_search_case_sensitive: bool,
 }
 
 impl Editor {
@@ -144,8 +212,11 @@ impl Editor {
         buffer.set_tab_width(tab_width);
         let highlighter =
             Highlighter::with_background(&config.syntax_theme, config.theme.background);
-        config.theme = config.theme.resolve(highlighter.is_light());
+        config.theme = config
+            .theme
+            .resolve_with_contrast(highlighter.is_light(), highlighter.is_contrast());
         let show_welcome = config.show_welcome && buffer.is_empty() && buffer.filename.is_none();
+        let soft_wrap = config.resolve_soft_wrap(buffer.filename.as_deref());
         let status_message = if buffer.read_only {
             let name = buffer.filename.as_deref().unwrap_or("[No Name]");
             Some(format!(
@@ -163,6 +234,7 @@ impl Editor {
             highlighter,
             show_welcome,
             show_help: false,
+            soft_wrap,
             last_click: None,
             viewport_scrolled_by_mouse: false,
             cx: 0,
@@ -174,6 +246,8 @@ impl Editor {
             quit_confirm_pending: false,
             status_message,
             prompt: PromptState::None,
+            last_search_query: String::new(),
+            last_search_case_sensitive: false,
         }
     }
 
@@ -227,22 +301,68 @@ impl Editor {
         format!(" {:>width$} │ ", file_row + 1, width = digits)
     }
 
+    /// Formats a blank continuation gutter cell (`"    │ "`) for soft-wrapped line segments.
+    pub fn format_continuation_gutter(&self) -> String {
+        let digits = self.buffer.len().max(1).to_string().len();
+        format!(" {:>width$} │ ", "", width = digits)
+    }
+
+    /// Returns the visual `(start_rx, end_rx)` segments for soft-wrapping `file_row` across
+    /// `text_cols` columns, including an extra empty cursor segment when `file_row == self.cy`
+    /// and the cursor sits at the exact right edge of a full wrapped segment.
+    pub fn row_wrap_segments(&self, file_row: usize, text_cols: usize) -> Vec<(usize, usize)> {
+        let wrap_cols = text_cols.max(1);
+        let Some(row) = self.buffer.get_row(file_row) else {
+            return vec![(0, 0)];
+        };
+        let mut segs = row.wrap_segments(wrap_cols);
+        if file_row == self.cy {
+            let rx = self.visual_cx();
+            if let Some(&(last_start, last_end)) = segs.last()
+                && rx >= last_end
+                && last_end.saturating_sub(last_start) >= wrap_cols
+            {
+                segs.push((last_end, last_end));
+            }
+        }
+        segs
+    }
+
+    fn cursor_wrap_segment_and_col(&self, wrap_cols: usize) -> (usize, usize) {
+        let rx = self.visual_cx();
+        let segs = self.row_wrap_segments(self.cy, wrap_cols);
+        for (idx, &(start_rx, end_rx)) in segs.iter().enumerate() {
+            if rx >= start_rx && (rx < end_rx || idx + 1 == segs.len()) {
+                return (idx, rx.saturating_sub(start_rx));
+            }
+        }
+        (0, 0)
+    }
+
+    /// Returns the number of visual screen rows required to display buffer row `file_row`
+    /// across `text_cols` columns when `self.soft_wrap` is active.
+    pub fn wrapped_row_height(&self, file_row: usize, text_cols: usize) -> usize {
+        if !self.soft_wrap {
+            return 1;
+        }
+        self.row_wrap_segments(file_row, text_cols).len()
+    }
+
     /// Returns the 0-based terminal screen row where the text viewport begins.
     pub fn first_text_screen_row(&self) -> u16 {
         u16::from(self.config.show_tab_line)
     }
 
-    /// Returns `true` when an interactive prompt bar should be rendered below the status bar.
+    /// Returns `true` when an interactive prompt is currently active in the bottom prompt bar.
     pub fn has_prompt_bar(&self) -> bool {
         !matches!(self.prompt, PromptState::None)
     }
 
     /// Computes the text viewport dimensions `(text_cols, text_rows)` after reserving the gutter,
-    /// the top tab bar (when enabled), the status bar row, and the bottom prompt bar (when active).
+    /// the top tab bar (when enabled), the status bar row, and the dedicated bottom prompt/message bar.
     pub fn text_viewport(&self, cols: u16, rows: u16) -> (usize, usize) {
         let text_cols = (cols as usize).saturating_sub(self.gutter_width());
-        let reserved_rows =
-            usize::from(self.config.show_tab_line) + 1 + usize::from(self.has_prompt_bar());
+        let reserved_rows = usize::from(self.config.show_tab_line) + 2;
         let text_rows = (rows as usize).saturating_sub(reserved_rows);
         (text_cols, text_rows)
     }
@@ -266,24 +386,29 @@ impl Editor {
         let version = env!("CARGO_PKG_VERSION");
         let title = format!("omo v{version} — One Mode Only");
         let rows = [
+            "╭────╮ ╭──╮ ╭──╮ ╭────╮",
+            "│ ◯  ├─┤  ╰─╯  ├─┤ ◯  │",
+            "╰────┴─╯       ╰─┴────╯",
+            "",
             title.as_str(),
-            "Amodal Terminal Text Editor",
+            "Unimodal Terminal Text Editor",
             "",
             "Quick Start:",
-            "  Type       : Insert text immediately",
-            "  Ctrl + S   : Save file",
-            "  Ctrl + Q   : Quit editor",
-            "  Ctrl + F   : Find in file",
-            "  Ctrl + G   : Go to line",
+            "  Type       : Insert Text Immediately",
+            "  Ctrl + S   : Save File",
+            "  Ctrl + Q   : Quit Editor",
+            "  Ctrl + F   : Find in File",
+            "  Ctrl + G   : Go to Line",
             "  Ctrl + Z/Y : Undo / Redo",
-            "  F1 / Alt+H : Toggle help guide",
+            "  F1 / Alt+H : Open / Close Help Overlay",
         ];
-        let inner_w = 38usize;
+        let max_line_w = rows.iter().map(|l| str_display_width(l)).max().unwrap_or(0);
+        let inner_w = (max_line_w + 2).max(38);
         let mut out = Vec::with_capacity(rows.len() + 2);
         out.push(format!("╭{}╮", "─".repeat(inner_w + 2)));
         for (idx, line) in rows.iter().enumerate() {
             let line_w = str_display_width(line);
-            if idx <= 1 {
+            if idx <= 5 {
                 let left_pad = inner_w.saturating_sub(line_w) / 2;
                 let right_pad = inner_w.saturating_sub(line_w + left_pad);
                 out.push(format!(
@@ -298,7 +423,7 @@ impl Editor {
             }
         }
         out.push(format!("╰{}╯", "─".repeat(inner_w + 2)));
-        out
+        adapt_box_for_console(out)
     }
 
     /// Formats the centered keybinding help overlay box lines (`F1` / `Alt+H`).
@@ -307,25 +432,31 @@ impl Editor {
             "omo Keybinding Reference",
             "",
             "File & Session:",
-            "  Ctrl+S / F2          : Save file",
-            "  Ctrl+Q               : Quit (twice if dirty)",
-            "  F1 / Alt+H / Esc     : Close help overlay",
+            "  Ctrl+S / F2           : Save File",
+            "  Ctrl+Q                : Quit (Twice if Dirty)",
+            "  F1 / Alt+H / Esc      : Open / Close Help Overlay",
             "",
             "Editing & Clipboard:",
-            "  Ctrl+Z / Ctrl+Y      : Undo / Redo",
-            "  Ctrl+C / Ctrl+X      : Copy / Cut",
-            "  Ctrl+V / Ctrl+A      : Paste / Select all",
-            "  Ctrl+D / Ctrl+Shift+D: Duplicate / Delete line",
-            "  Alt+Up / Alt+Down    : Move line(s) up / down",
-            "  Tab / Shift+Tab      : Indent / Unindent",
+            "  Ctrl+Z / Ctrl+Y       : Undo / Redo",
+            "  Ctrl+C / Ctrl+X       : Copy / Cut",
+            "  Ctrl+V / Ctrl+A       : Paste / Select All",
+            "  Ctrl+U / Alt+U        : Cycle Selection Case",
+            "  Ctrl+D / Ctrl+Shift+D : Duplicate / Delete Line",
+            "  Alt+Up / Alt+Down     : Move Line(s) Up / Down",
+            "  Tab / Shift+Tab       : Indent / Unindent",
+            "  Alt+W                 : Toggle Soft Wrap",
             "",
             "Navigation & Search:",
-            "  Ctrl+F / F3          : Incremental search",
-            "  Ctrl+G               : Go to line",
-            "  Ctrl+Left / Right    : Jump by word",
-            "  Shift + Arrows       : Select text",
+            "  Ctrl+F / F3           : Incremental Search",
+            "  Ctrl+U / Ctrl+Bksp    : Clear Search Query",
+            "  Ctrl+G                : Go to Line",
+            "  Home / End / PgUp/Dn  : Line / Page Navigation",
+            "  Ctrl+Left / Right     : Jump by Word",
+            "  Shift + Arrows        : Select Text",
         ];
-        let inner_w = 46usize;
+        let max_line_w = rows.iter().map(|l| str_display_width(l)).max().unwrap_or(0);
+        let raw_w = max_line_w + 2;
+        let inner_w = if raw_w % 2 == 1 { raw_w + 1 } else { raw_w };
         let mut out = Vec::with_capacity(rows.len() + 2);
         out.push(format!("╭{}╮", "─".repeat(inner_w + 2)));
         for (idx, line) in rows.iter().enumerate() {
@@ -345,7 +476,7 @@ impl Editor {
             }
         }
         out.push(format!("╰{}╯", "─".repeat(inner_w + 2)));
-        out
+        adapt_box_for_console(out)
     }
 
     /// Returns `true` if the active cursor should be shown on screen for a viewport of `text_rows` lines.
@@ -362,14 +493,25 @@ impl Editor {
     /// Translates terminal screen coordinates `(screen_col, screen_row)` into buffer coordinates
     /// `Position { row, col }`, returning `None` if the click occurred outside the text viewport.
     /// Coordinates inside the line-number gutter (`screen_col < gutter_width`) clamp to column `0`.
+    #[allow(dead_code)]
     pub fn screen_to_buffer_pos(
         &self,
         screen_col: u16,
         screen_row: u16,
         total_rows: u16,
     ) -> Option<Position> {
+        self.screen_to_buffer_pos_with_cols(screen_col, screen_row, 80, total_rows)
+    }
+
+    pub fn screen_to_buffer_pos_with_cols(
+        &self,
+        screen_col: u16,
+        screen_row: u16,
+        total_cols: u16,
+        total_rows: u16,
+    ) -> Option<Position> {
         let top = self.first_text_screen_row();
-        let (_, text_rows) = self.text_viewport(80, total_rows);
+        let (text_cols, text_rows) = self.text_viewport(total_cols, total_rows);
         if screen_row < top || (screen_row - top) as usize >= text_rows {
             return None;
         }
@@ -378,8 +520,42 @@ impl Editor {
         }
 
         let rel_row = (screen_row - top) as usize;
-        let file_row = (self.row_offset + rel_row).min(self.buffer.len() - 1);
         let gutter_w = self.gutter_width();
+
+        if self.soft_wrap {
+            let wrap_cols = text_cols.max(1);
+            let mut cur_vis = 0usize;
+            let mut file_row = self.row_offset.min(self.buffer.len() - 1);
+            let mut seg = 0usize;
+            while file_row < self.buffer.len() {
+                let h = self.wrapped_row_height(file_row, wrap_cols);
+                if rel_row < cur_vis + h {
+                    seg = rel_row - cur_vis;
+                    break;
+                }
+                cur_vis += h;
+                if file_row + 1 >= self.buffer.len() {
+                    seg = h.saturating_sub(1);
+                    break;
+                }
+                file_row += 1;
+            }
+            let segs = self.row_wrap_segments(file_row, wrap_cols);
+            let (seg_start, seg_end) = segs.get(seg).copied().unwrap_or((0, 0));
+            let cx = if (screen_col as usize) < gutter_w {
+                self.buffer
+                    .get_row(file_row)
+                    .map_or(0, |row| row.rx_to_cx(seg_start))
+            } else {
+                let target_rx = (seg_start + (screen_col as usize - gutter_w)).min(seg_end);
+                self.buffer
+                    .get_row(file_row)
+                    .map_or(0, |row| row.rx_to_cx(target_rx))
+            };
+            return Some(Position::new(file_row, cx));
+        }
+
+        let file_row = (self.row_offset + rel_row).min(self.buffer.len() - 1);
         let cx = if (screen_col as usize) < gutter_w {
             0
         } else {
@@ -435,8 +611,23 @@ impl Editor {
             }
             PromptState::None => {}
         }
-        let (screen_cx, screen_cy) = self.cursor_screen_position();
-        let max_text_row = rows.saturating_sub(2);
+        let (screen_cx, screen_cy) = if self.soft_wrap {
+            let wrap_cols = (cols as usize).saturating_sub(self.gutter_width()).max(1);
+            let mut visual_y = self.first_text_screen_row() as usize;
+            for r in self.row_offset..self.cy {
+                visual_y += self.wrapped_row_height(r, wrap_cols);
+            }
+            let (seg_idx, col_in_seg) = self.cursor_wrap_segment_and_col(wrap_cols);
+            visual_y += seg_idx;
+            let visual_x = self.gutter_width() + col_in_seg;
+            (
+                visual_x.min(u16::MAX as usize) as u16,
+                visual_y.min(u16::MAX as usize) as u16,
+            )
+        } else {
+            self.cursor_screen_position()
+        };
+        let max_text_row = rows.saturating_sub(3);
         (screen_cx.min(max_col), screen_cy.min(max_text_row))
     }
 
@@ -449,11 +640,7 @@ impl Editor {
         let name = self.buffer.filename.as_deref().unwrap_or("[No Name]");
         let dirty = if self.buffer.dirty { "[+]" } else { "" };
         let syntax = self.detected_syntax_name();
-        let left = if let Some(msg) = &self.status_message {
-            format!(" {name}{dirty} │ {syntax} │ {msg}")
-        } else {
-            format!(" {name}{dirty} │ {syntax}")
-        };
+        let left = format!(" {name}{dirty} │ {syntax}");
 
         let eol = if self.buffer.crlf { "CRLF" } else { "LF" };
         let right = format!(
@@ -481,10 +668,20 @@ impl Editor {
         }
     }
 
-    /// Formats the interactive prompt bar displayed on the line below the status bar.
+    /// Formats the bottom prompt/message bar displayed on the line below the status bar.
     pub fn format_prompt_bar(&self, cols: usize) -> String {
         if cols == 0 {
             return String::new();
+        }
+
+        if matches!(self.prompt, PromptState::None) {
+            let Some(msg) = &self.status_message else {
+                return " ".repeat(cols);
+            };
+            let raw = format!(" {msg}");
+            let (truncated, width) = truncate_to_display_width(&raw, cols);
+            let padding = " ".repeat(cols - width);
+            return format!("{truncated}{padding}");
         }
 
         let raw = match &self.prompt {
@@ -501,7 +698,7 @@ impl Editor {
                 format!(" Search [{mode}]: {query}")
             }
             PromptState::GotoLine { input } => format!(" Go to line: {input}"),
-            PromptState::None => return String::new(),
+            PromptState::None => unreachable!(),
         };
 
         let (clean, width) = truncate_to_display_width(&raw, usize::MAX);
@@ -522,6 +719,27 @@ impl Editor {
         if self.cy < self.row_offset {
             self.row_offset = self.cy;
         }
+
+        if self.soft_wrap {
+            self.col_offset = 0;
+            let wrap_cols = screen_cols.max(1);
+            if screen_rows > 0 {
+                let (cur_seg, _) = self.cursor_wrap_segment_and_col(wrap_cols);
+                while self.row_offset < self.cy {
+                    let mut used_rows = 0usize;
+                    for r in self.row_offset..self.cy {
+                        used_rows += self.wrapped_row_height(r, wrap_cols);
+                    }
+                    used_rows += cur_seg + 1;
+                    if used_rows <= screen_rows {
+                        break;
+                    }
+                    self.row_offset += 1;
+                }
+            }
+            return;
+        }
+
         if screen_rows > 0 && self.cy >= self.row_offset + screen_rows {
             self.row_offset = self.cy - screen_rows + 1;
         }
@@ -590,20 +808,46 @@ impl Editor {
                 self.desired_cx = self.visual_cx();
             }
             KeyCode::PageUp => {
-                let step = viewport_rows.max(1);
-                self.cy = self.cy.saturating_sub(step);
-                self.cx = self
-                    .buffer
-                    .get_row(self.cy)
-                    .map_or(0, |row| row.rx_to_cx(self.desired_cx));
+                if self.buffer.is_empty() || self.cy == 0 {
+                    self.cy = 0;
+                    self.cx = 0;
+                    self.desired_cx = 0;
+                    self.row_offset = 0;
+                } else {
+                    let step = viewport_rows.max(1);
+                    self.cy = self.cy.saturating_sub(step);
+                    self.row_offset = self.row_offset.saturating_sub(step);
+                    if self.cy == 0 {
+                        self.cx = 0;
+                        self.desired_cx = 0;
+                    } else {
+                        self.cx = self
+                            .buffer
+                            .get_row(self.cy)
+                            .map_or(0, |row| row.rx_to_cx(self.desired_cx));
+                    }
+                }
             }
             KeyCode::PageDown if !self.buffer.is_empty() => {
-                let step = viewport_rows.max(1);
-                self.cy = (self.cy + step).min(self.buffer.len() - 1);
-                self.cx = self
-                    .buffer
-                    .get_row(self.cy)
-                    .map_or(0, |row| row.rx_to_cx(self.desired_cx));
+                let last_row = self.buffer.len() - 1;
+                if self.cy >= last_row {
+                    self.cy = last_row;
+                    self.cx = self.current_row_len();
+                    self.desired_cx = self.visual_cx();
+                } else {
+                    let step = viewport_rows.max(1);
+                    self.cy = (self.cy + step).min(last_row);
+                    self.row_offset = (self.row_offset + step).min(last_row);
+                    if self.cy == last_row {
+                        self.cx = self.current_row_len();
+                        self.desired_cx = self.visual_cx();
+                    } else {
+                        self.cx = self
+                            .buffer
+                            .get_row(self.cy)
+                            .map_or(0, |row| row.rx_to_cx(self.desired_cx));
+                    }
+                }
             }
             _ => {}
         }
@@ -694,7 +938,8 @@ impl Editor {
             };
 
             // Closing delimiter skip-over (overtype) when the exact closing delimiter is already under cursor
-            if is_closing_delimiter(c) && next_ch == Some(c) {
+            let suppress_gt_skip_for_arrow = c == '>' && matches!(prev_ch, Some('-' | '='));
+            if is_closing_delimiter(c) && next_ch == Some(c) && !suppress_gt_skip_for_arrow {
                 self.buffer.break_undo_coalesce();
                 self.cx += 1;
                 self.desired_cx = self.visual_cx();
@@ -705,8 +950,18 @@ impl Editor {
                 let suppress_for_quote_after_word = matches!(c, '\'' | '`')
                     && prev_ch.is_some_and(|p| p.is_alphanumeric() || p == '_');
                 let suppress_before_word = next_ch.is_some_and(|n| n.is_alphanumeric() || n == '_');
+                let first_non_ws = self
+                    .buffer
+                    .get_row(self.cy)
+                    .map_or(0, |r| r.first_non_whitespace_cx());
+                let suppress_for_angle_operator = c == '<'
+                    && (prev_ch == Some('<')
+                        || (prev_ch.is_some_and(char::is_whitespace) && self.cx > first_non_ws));
 
-                if !suppress_for_quote_after_word && !suppress_before_word {
+                if !suppress_for_quote_after_word
+                    && !suppress_before_word
+                    && !suppress_for_angle_operator
+                {
                     self.buffer.insert_char(self.cx, self.cy, c);
                     self.buffer
                         .insert_char_no_snapshot(self.cx + 1, self.cy, close_ch);
@@ -781,9 +1036,16 @@ impl Editor {
             return;
         }
 
-        let (new_cx, new_cy) =
-            self.buffer
-                .insert_newline_with_indent(self.cx, self.cy, self.config.auto_indent);
+        let (tab_width, expand_tabs) = self
+            .config
+            .resolve_filetype_settings(self.buffer.filename.as_deref());
+        let (new_cx, new_cy) = self.buffer.insert_newline_smart(
+            self.cx,
+            self.cy,
+            self.config.auto_indent,
+            tab_width,
+            expand_tabs,
+        );
         self.cx = new_cx;
         self.cy = new_cy;
         self.desired_cx = self.visual_cx();
@@ -819,6 +1081,31 @@ impl Editor {
                 self.desired_cx = self.visual_cx();
             }
             return;
+        }
+
+        let (tab_width, expand_tabs) = self
+            .config
+            .resolve_filetype_settings(self.buffer.filename.as_deref());
+        if expand_tabs
+            && self.cx > 1
+            && let Some(row) = self.buffer.get_row(self.cy)
+            && row.buffer.chars().take(self.cx).all(|c| c == ' ')
+        {
+            let step = tab_width.max(1);
+            let remove_count = ((self.cx - 1) % step) + 1;
+            if remove_count > 1 {
+                self.buffer.record_snapshot(self.cx, self.cy);
+                for _ in 0..remove_count {
+                    if let Some((new_cx, new_cy)) =
+                        self.buffer.delete_char_no_snapshot(self.cx, self.cy)
+                    {
+                        self.cx = new_cx;
+                        self.cy = new_cy;
+                    }
+                }
+                self.desired_cx = self.visual_cx();
+                return;
+            }
         }
 
         if let Some((new_cx, new_cy)) = self.buffer.delete_char(self.cx, self.cy) {
@@ -1009,6 +1296,43 @@ impl Editor {
         self.desired_cx = self.visual_cx();
     }
 
+    /// Cycles the case of the active selection (`lowercase` -> `Title Case` -> `UPPERCASE` -> `lowercase`),
+    /// preserving the active selection across the transformed text. Does nothing if no selection is active.
+    pub fn trigger_cycle_case(&mut self) {
+        let Some(sel) = self.active_selection() else {
+            return;
+        };
+        let (start, end) = sel.ordered();
+        let selected = self.buffer.extract_range(start, end);
+        if !selected.chars().any(char::is_alphabetic) {
+            return;
+        }
+        let transformed = cycle_text_case(&selected);
+        if transformed == selected {
+            return;
+        }
+
+        let head_was_at_start = sel.head < sel.anchor;
+        self.buffer.break_undo_coalesce();
+        self.buffer.record_snapshot(self.cx, self.cy);
+        let pos = self.buffer.delete_range_no_snapshot(start, end);
+        let (new_cx, new_cy) = self
+            .buffer
+            .insert_str_no_snapshot(pos.col, pos.row, &transformed);
+        let new_end = Position::new(new_cy, new_cx);
+
+        if head_was_at_start {
+            self.selection = Some(Selection::new(new_end, pos));
+            self.cx = pos.col;
+            self.cy = pos.row;
+        } else {
+            self.selection = Some(Selection::new(pos, new_end));
+            self.cx = new_end.col;
+            self.cy = new_end.row;
+        }
+        self.desired_cx = self.visual_cx();
+    }
+
     /// Duplicates the current line directly below and moves the cursor to the duplicated line.
     pub fn trigger_duplicate_line(&mut self) {
         self.selection = None;
@@ -1172,6 +1496,8 @@ impl Editor {
             } => {
                 let first_line = normalized.lines().next().unwrap_or("");
                 query.push_str(first_line);
+                self.last_search_query = query.clone();
+                self.viewport_scrolled_by_mouse = false;
                 if let Some((match_cx, match_cy)) =
                     self.buffer
                         .find_with_case(&query, saved_cx, saved_cy, true, case_sensitive)
@@ -1228,13 +1554,15 @@ impl Editor {
     }
 
     /// Processes a mouse event (`Down`, `Drag`, `ScrollUp`, `ScrollDown`) against the editor state.
-    pub fn handle_mouse_event(&mut self, mouse: MouseEvent, _cols: u16, rows: u16) {
+    pub fn handle_mouse_event(&mut self, mouse: MouseEvent, cols: u16, rows: u16) {
         if !matches!(mouse.kind, MouseEventKind::Moved | MouseEventKind::Up(_)) {
             self.show_welcome = false;
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let Some(pos) = self.screen_to_buffer_pos(mouse.column, mouse.row, rows) else {
+                let Some(pos) =
+                    self.screen_to_buffer_pos_with_cols(mouse.column, mouse.row, cols, rows)
+                else {
                     return;
                 };
                 self.quit_confirm_pending = false;
@@ -1307,7 +1635,9 @@ impl Editor {
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(pos) = self.screen_to_buffer_pos(mouse.column, mouse.row, rows) else {
+                let Some(pos) =
+                    self.screen_to_buffer_pos_with_cols(mouse.column, mouse.row, cols, rows)
+                else {
                     return;
                 };
                 self.viewport_scrolled_by_mouse = false;
@@ -1324,15 +1654,58 @@ impl Editor {
                 };
             }
             MouseEventKind::ScrollUp => {
-                self.viewport_scrolled_by_mouse = true;
-                self.row_offset = self.row_offset.saturating_sub(MOUSE_SCROLL_LINES);
+                if mouse
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.scroll_horizontal(false);
+                } else {
+                    self.viewport_scrolled_by_mouse = true;
+                    self.row_offset = self.row_offset.saturating_sub(MOUSE_SCROLL_LINES);
+                }
             }
             MouseEventKind::ScrollDown => {
-                self.viewport_scrolled_by_mouse = true;
-                let max_offset = self.buffer.len().saturating_sub(1);
-                self.row_offset = (self.row_offset + MOUSE_SCROLL_LINES).min(max_offset);
+                if mouse
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.scroll_horizontal(true);
+                } else {
+                    self.viewport_scrolled_by_mouse = true;
+                    let max_offset = self.buffer.len().saturating_sub(1);
+                    self.row_offset = (self.row_offset + MOUSE_SCROLL_LINES).min(max_offset);
+                }
+            }
+            MouseEventKind::ScrollLeft => {
+                self.scroll_horizontal(false);
+            }
+            MouseEventKind::ScrollRight => {
+                self.scroll_horizontal(true);
             }
             _ => {}
+        }
+    }
+
+    fn scroll_horizontal(&mut self, right: bool) {
+        if self.soft_wrap {
+            return;
+        }
+        self.viewport_scrolled_by_mouse = true;
+        let effective_right = if self.config.invert_horizontal_scroll {
+            !right
+        } else {
+            right
+        };
+        if effective_right {
+            let max_rx = (0..self.buffer.len())
+                .filter_map(|i| self.buffer.get_row(i))
+                .map(|r| r.render_len)
+                .max()
+                .unwrap_or(0);
+            let max_offset = max_rx.saturating_sub(1);
+            self.col_offset = (self.col_offset + MOUSE_H_SCROLL_COLS).min(max_offset);
+        } else {
+            self.col_offset = self.col_offset.saturating_sub(MOUSE_H_SCROLL_COLS);
         }
     }
 
@@ -1395,13 +1768,26 @@ impl Editor {
         self.status_message = None;
     }
 
-    /// Opens the interactive status-bar search prompt (case-insensitive by default).
+    /// Opens the interactive search prompt, restoring any previous search query from the current session.
     pub fn trigger_find(&mut self) {
+        let saved_cx = self.cx;
+        let saved_cy = self.cy;
+        let query = self.last_search_query.clone();
+        let case_sensitive = self.last_search_case_sensitive;
+        if !query.is_empty()
+            && let Some((match_cx, match_cy)) =
+                self.buffer
+                    .find_with_case(&query, saved_cx, saved_cy, true, case_sensitive)
+        {
+            self.cx = match_cx;
+            self.cy = match_cy;
+            self.desired_cx = self.visual_cx();
+        }
         self.prompt = PromptState::Search {
-            query: String::new(),
-            saved_cx: self.cx,
-            saved_cy: self.cy,
-            case_sensitive: false,
+            query,
+            saved_cx,
+            saved_cy,
+            case_sensitive,
         };
         self.status_message = None;
     }
@@ -1446,9 +1832,7 @@ impl Editor {
                     select: modifiers.contains(KeyModifiers::SHIFT),
                 }
             }
-            (KeyCode::Char(c), modifiers)
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            (KeyCode::Char(c), modifiers) if is_printable_text_input(c, modifiers) => {
                 EditorCommand::InsertChar(c)
             }
             _ => EditorCommand::Noop,
@@ -1459,6 +1843,17 @@ impl Editor {
     pub fn trigger_toggle_help(&mut self) {
         self.show_welcome = false;
         self.show_help = !self.show_help;
+    }
+
+    /// Toggles soft line wrapping (`Alt+W`).
+    pub fn trigger_toggle_wrap(&mut self) {
+        self.soft_wrap = !self.soft_wrap;
+        if self.soft_wrap {
+            self.col_offset = 0;
+            self.status_message = Some("Soft wrap enabled.".to_string());
+        } else {
+            self.status_message = Some("Soft wrap disabled.".to_string());
+        }
     }
 
     /// Executes a single `Action` and returns `true` if subsequent chained actions should continue.
@@ -1495,6 +1890,10 @@ impl Editor {
             }
             Action::SelectAll => {
                 self.trigger_select_all();
+                true
+            }
+            Action::CycleCase => {
+                self.trigger_cycle_case();
                 true
             }
             Action::DuplicateLine => {
@@ -1553,6 +1952,10 @@ impl Editor {
                 self.trigger_toggle_help();
                 false
             }
+            Action::ToggleWrap => {
+                self.trigger_toggle_wrap();
+                true
+            }
         }
     }
 
@@ -1563,7 +1966,11 @@ impl Editor {
         }
 
         if self.show_help {
-            if matches!(key.code, KeyCode::Esc | KeyCode::F(1))
+            let is_quit_or_help = self.config.actions_for_key(key).is_some_and(|acts| {
+                acts.contains(&Action::Quit) || acts.contains(&Action::ToggleHelp)
+            });
+            if is_quit_or_help
+                || matches!(key.code, KeyCode::Esc | KeyCode::F(1))
                 || (matches!(key.code, KeyCode::Char('h' | 'H'))
                     && key.modifiers.contains(KeyModifiers::ALT))
                 || (matches!(key.code, KeyCode::Char('q' | 'Q'))
@@ -1582,6 +1989,30 @@ impl Editor {
                 && self.prompt == PromptState::None
                 && self.selection.is_none()
             {
+                return;
+            }
+        }
+
+        if self.prompt != PromptState::None {
+            if self
+                .config
+                .actions_for_key(key)
+                .is_some_and(|acts| acts.contains(&Action::Quit))
+            {
+                self.prompt = PromptState::None;
+                self.desired_cx = self.visual_cx();
+                self.status_message = None;
+                self.snap_viewport_to_cursor(viewport_rows);
+                return;
+            }
+            if self
+                .config
+                .actions_for_key(key)
+                .is_some_and(|acts| acts.contains(&Action::Paste))
+            {
+                let text = self.clipboard.get_text();
+                self.handle_paste_event(&text);
+                self.snap_viewport_to_cursor(viewport_rows);
                 return;
             }
         }
@@ -1608,11 +2039,7 @@ impl Editor {
                         input.pop();
                         self.prompt = PromptState::SaveAs { input };
                     }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
+                    KeyCode::Char(c) if is_printable_text_input(c, key.modifiers) => {
                         input.push(c);
                         self.prompt = PromptState::SaveAs { input };
                     }
@@ -1638,7 +2065,13 @@ impl Editor {
                                     Some(format!("Wrote {bytes} bytes to {path} (sudo)"));
                             }
                             Err(err) => {
-                                self.status_message = Some(format!("Sudo save error: {err}"));
+                                if let Some(backup) = self.buffer.write_emergency_backup(&path) {
+                                    self.status_message = Some(format!(
+                                        "Sudo save error: {err} (backup saved to {backup})"
+                                    ));
+                                } else {
+                                    self.status_message = Some(format!("Sudo save error: {err}"));
+                                }
                             }
                         }
                     }
@@ -1663,14 +2096,17 @@ impl Editor {
                         self.desired_cx = self.visual_cx();
                         self.prompt = PromptState::None;
                         self.status_message = Some("Search canceled.".to_string());
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
                     KeyCode::Enter => {
                         self.desired_cx = self.visual_cx();
                         self.prompt = PromptState::None;
                         self.status_message = None;
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
                     KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::ALT) => {
                         case_sensitive = !case_sensitive;
+                        self.last_search_case_sensitive = case_sensitive;
                         if let Some((match_cx, match_cy)) = self.buffer.find_with_case(
                             &query,
                             saved_cx,
@@ -1692,6 +2128,57 @@ impl Editor {
                             saved_cy,
                             case_sensitive,
                         };
+                        self.snap_viewport_to_cursor(viewport_rows);
+                    }
+                    KeyCode::Delete => {
+                        query.clear();
+                        self.last_search_query.clear();
+                        self.cx = saved_cx;
+                        self.cy = saved_cy;
+                        self.desired_cx = self.visual_cx();
+                        self.prompt = PromptState::Search {
+                            query,
+                            saved_cx,
+                            saved_cy,
+                            case_sensitive,
+                        };
+                        self.snap_viewport_to_cursor(viewport_rows);
+                    }
+                    KeyCode::Backspace
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        query.clear();
+                        self.last_search_query.clear();
+                        self.cx = saved_cx;
+                        self.cy = saved_cy;
+                        self.desired_cx = self.visual_cx();
+                        self.prompt = PromptState::Search {
+                            query,
+                            saved_cx,
+                            saved_cy,
+                            case_sensitive,
+                        };
+                        self.snap_viewport_to_cursor(viewport_rows);
+                    }
+                    KeyCode::Char('u' | 'U' | 'w' | 'W' | 'd' | 'D')
+                        if key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        query.clear();
+                        self.last_search_query.clear();
+                        self.cx = saved_cx;
+                        self.cy = saved_cy;
+                        self.desired_cx = self.visual_cx();
+                        self.prompt = PromptState::Search {
+                            query,
+                            saved_cx,
+                            saved_cy,
+                            case_sensitive,
+                        };
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
                     KeyCode::Down | KeyCode::Right => {
                         if let Some((match_cx, match_cy)) = self.buffer.find_with_case(
@@ -1705,6 +2192,7 @@ impl Editor {
                             self.cy = match_cy;
                             self.desired_cx = self.visual_cx();
                         }
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
                     KeyCode::Up | KeyCode::Left => {
                         if let Some((match_cx, match_cy)) = self.buffer.find_with_case(
@@ -1718,9 +2206,11 @@ impl Editor {
                             self.cy = match_cy;
                             self.desired_cx = self.visual_cx();
                         }
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
                     KeyCode::Backspace => {
                         query.pop();
+                        self.last_search_query = query.clone();
                         if let Some((match_cx, match_cy)) = self.buffer.find_with_case(
                             &query,
                             saved_cx,
@@ -1742,13 +2232,11 @@ impl Editor {
                             saved_cy,
                             case_sensitive,
                         };
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
+                    KeyCode::Char(c) if is_printable_text_input(c, key.modifiers) => {
                         query.push(c);
+                        self.last_search_query = query.clone();
                         if let Some((match_cx, match_cy)) = self.buffer.find_with_case(
                             &query,
                             saved_cx,
@@ -1770,6 +2258,7 @@ impl Editor {
                             saved_cy,
                             case_sensitive,
                         };
+                        self.snap_viewport_to_cursor(viewport_rows);
                     }
                     _ => {}
                 }
@@ -1799,6 +2288,7 @@ impl Editor {
                                     .map_or(0, |row| row.rx_to_cx(self.desired_cx));
                             }
                             self.status_message = None;
+                            self.snap_viewport_to_cursor(viewport_rows);
                         } else {
                             self.status_message = Some("Invalid line number.".to_string());
                         }
@@ -1932,9 +2422,16 @@ impl Editor {
             self.draw_tab_line(&mut stdout, cols)?;
         }
         self.draw_rows(&mut stdout, cols, rows)?;
-        let show_prompt_row = self.has_prompt_bar() && rows >= 2;
-        self.draw_status_bar(&mut stdout, cols, show_prompt_row)?;
+        let show_prompt_row = rows >= 2;
+        let status_row = if show_prompt_row {
+            rows.saturating_sub(2)
+        } else {
+            rows.saturating_sub(1)
+        };
+        queue!(stdout, cursor::MoveTo(0, status_row))?;
+        self.draw_status_bar(&mut stdout, cols, false)?;
         if show_prompt_row {
+            queue!(stdout, cursor::MoveTo(0, rows.saturating_sub(1)))?;
             self.draw_prompt_bar(&mut stdout, cols)?;
         }
 
@@ -1946,7 +2443,12 @@ impl Editor {
             self.draw_overlay_box(&mut stdout, cols, rows, &box_lines)?;
         }
 
-        if !self.show_help && self.is_cursor_visible(text_rows) {
+        let cursor_h_visible = self.has_prompt_bar() || self.soft_wrap || {
+            let rx = self.visual_cx();
+            let cols_bound = text_cols.max(1);
+            rx >= self.col_offset && rx < self.col_offset + cols_bound
+        };
+        if !self.show_help && self.is_cursor_visible(text_rows) && cursor_h_visible {
             let (screen_cx, screen_cy) = self.active_cursor_screen_position(cols, rows);
             queue!(stdout, cursor::MoveTo(screen_cx, screen_cy), cursor::Show)?;
         }
@@ -1998,12 +2500,7 @@ impl Editor {
             }
         }
 
-        queue!(
-            stdout,
-            Clear(ClearType::UntilNewLine),
-            ResetColor,
-            Print("\r\n")
-        )?;
+        queue!(stdout, ResetColor)?;
         Ok(())
     }
 
@@ -2017,7 +2514,7 @@ impl Editor {
     ) -> Result<()> {
         let box_h = box_lines.len();
         let box_w = box_lines.first().map_or(0, |l| str_display_width(l));
-        if box_w == 0 || box_h == 0 || (cols as usize) < box_w + 4 || (rows as usize) < box_h + 3 {
+        if box_w == 0 || box_h == 0 || (cols as usize) < box_w || (rows as usize) < box_h {
             return Ok(());
         }
 
@@ -2029,13 +2526,20 @@ impl Editor {
         } else {
             (188, 190, 196)
         };
-        let border_fg = if self.highlighter.is_light() {
-            (0, 85, 255)
+        let default_border_fg = if crate::highlighter::is_linux_console() {
+            (170, 170, 170)
+        } else if self.highlighter.is_contrast() && self.highlighter.is_light() {
+            (0, 0, 0)
+        } else if self.highlighter.is_contrast() {
+            (255, 255, 255)
+        } else if self.highlighter.is_light() {
+            (118, 122, 138)
         } else {
-            (70, 127, 242)
+            (75, 80, 89)
         };
 
         let fg = self.config.theme.foreground.unwrap_or(default_box_fg);
+        let border_fg = self.config.theme.gutter_fg.unwrap_or(default_border_fg);
 
         if let Some((r, g, b)) = self.config.theme.status_bg.or(self.config.theme.background) {
             queue!(stdout, SetBackgroundColor(Color::Rgb { r, g, b }))?;
@@ -2099,9 +2603,10 @@ impl Editor {
         stdout: &mut std::io::Stdout,
         file_row: usize,
         buffer_row: &crate::buffer::Row,
+        col_offset: usize,
         text_cols: usize,
         syntax_name: &str,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let search_query = match &self.prompt {
             PromptState::Search {
                 query,
@@ -2114,7 +2619,7 @@ impl Editor {
         let ctx = RowRenderContext {
             row: buffer_row,
             file_row,
-            col_offset: self.col_offset,
+            col_offset,
             max_cols: text_cols,
             syntax_enabled: self.highlighter.is_enabled(),
             syntax_name,
@@ -2132,6 +2637,7 @@ impl Editor {
             bg: self.config.theme.background,
             reverse: false,
         };
+        let mut printed_cols = 0usize;
 
         for span in spans {
             if span.style.reverse != prev_style.reverse {
@@ -2155,6 +2661,7 @@ impl Editor {
                     queue!(stdout, SetForegroundColor(Color::Reset))?;
                 }
             }
+            printed_cols += str_display_width(&span.text);
             queue!(stdout, Print(&span.text))?;
             prev_style = span.style;
         }
@@ -2163,7 +2670,7 @@ impl Editor {
             queue!(stdout, SetAttribute(Attribute::NoReverse))?;
         }
         self.apply_editor_theme(stdout)?;
-        Ok(())
+        Ok(printed_cols)
     }
 
     fn draw_gutter_cell(&self, stdout: &mut std::io::Stdout, gutter: &str) -> Result<()> {
@@ -2195,15 +2702,88 @@ impl Editor {
         let (text_cols, text_rows) = self.text_viewport(cols, rows);
         let gutter_w = self.gutter_width();
         let syntax_name = self.detected_syntax_name();
+        let top_row = self.first_text_screen_row() as usize;
+
+        if self.soft_wrap {
+            let wrap_cols = text_cols.max(1);
+            let mut screen_y = 0usize;
+            let mut file_row = self.row_offset;
+            while screen_y < text_rows {
+                if let Some(buffer_row) = self.buffer.get_row(file_row) {
+                    let segs = self.row_wrap_segments(file_row, wrap_cols);
+                    for (seg, &(seg_start, seg_end)) in segs.iter().enumerate() {
+                        if screen_y >= text_rows {
+                            break;
+                        }
+                        let term_row = (top_row + screen_y).min(u16::MAX as usize) as u16;
+                        queue!(stdout, cursor::MoveTo(0, term_row))?;
+                        self.apply_editor_theme(stdout)?;
+                        let gutter = if seg == 0 {
+                            self.format_gutter_line(file_row)
+                        } else {
+                            self.format_continuation_gutter()
+                        };
+                        self.draw_gutter_cell(stdout, &gutter)?;
+                        let seg_width = seg_end.saturating_sub(seg_start);
+                        let printed_cols = self.draw_row_content(
+                            stdout,
+                            file_row,
+                            buffer_row,
+                            seg_start,
+                            seg_width,
+                            &syntax_name,
+                        )?;
+                        if printed_cols < text_cols {
+                            queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                        }
+                        screen_y += 1;
+                    }
+                    file_row += 1;
+                } else if self.buffer.is_empty() && file_row == 0 && screen_y == 0 {
+                    let term_row = (top_row + screen_y).min(u16::MAX as usize) as u16;
+                    queue!(stdout, cursor::MoveTo(0, term_row))?;
+                    self.apply_editor_theme(stdout)?;
+                    let gutter = self.format_gutter_line(0);
+                    self.draw_gutter_cell(stdout, &gutter)?;
+                    if text_cols > 0 {
+                        queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                    }
+                    screen_y += 1;
+                    file_row += 1;
+                } else {
+                    let term_row = (top_row + screen_y).min(u16::MAX as usize) as u16;
+                    queue!(stdout, cursor::MoveTo(0, term_row))?;
+                    self.apply_editor_theme(stdout)?;
+                    let blank_gutter = " ".repeat(gutter_w);
+                    self.draw_gutter_cell(stdout, &blank_gutter)?;
+                    if text_cols > 0 {
+                        queue!(stdout, Clear(ClearType::UntilNewLine))?;
+                    }
+                    screen_y += 1;
+                }
+            }
+            queue!(stdout, ResetColor)?;
+            return Ok(());
+        }
 
         for row in 0..text_rows {
             let file_row = self.row_offset + row;
+            let term_row = (top_row + row).min(u16::MAX as usize) as u16;
+            queue!(stdout, cursor::MoveTo(0, term_row))?;
             self.apply_editor_theme(stdout)?;
 
+            let mut printed_cols = 0usize;
             if let Some(buffer_row) = self.buffer.get_row(file_row) {
                 let gutter = self.format_gutter_line(file_row);
                 self.draw_gutter_cell(stdout, &gutter)?;
-                self.draw_row_content(stdout, file_row, buffer_row, text_cols, &syntax_name)?;
+                printed_cols = self.draw_row_content(
+                    stdout,
+                    file_row,
+                    buffer_row,
+                    self.col_offset,
+                    text_cols,
+                    &syntax_name,
+                )?;
             } else if self.buffer.is_empty() && file_row == 0 {
                 let gutter = self.format_gutter_line(0);
                 self.draw_gutter_cell(stdout, &gutter)?;
@@ -2212,7 +2792,9 @@ impl Editor {
                 self.draw_gutter_cell(stdout, &blank_gutter)?;
             }
 
-            queue!(stdout, Clear(ClearType::UntilNewLine), Print("\r\n"))?;
+            if printed_cols < text_cols {
+                queue!(stdout, Clear(ClearType::UntilNewLine))?;
+            }
         }
         queue!(stdout, ResetColor)?;
         Ok(())
@@ -2244,7 +2826,6 @@ impl Editor {
         queue!(
             stdout,
             Print(status),
-            Clear(ClearType::UntilNewLine),
             ResetColor,
             SetAttribute(Attribute::Reset)
         )?;
@@ -2261,7 +2842,6 @@ impl Editor {
         queue!(
             stdout,
             Print(prompt),
-            Clear(ClearType::UntilNewLine),
             ResetColor,
             SetAttribute(Attribute::Reset)
         )?;
@@ -2394,15 +2974,32 @@ mod tests {
 
         editor.move_cursor(KeyCode::PageDown, 3);
         assert_eq!(editor.cy, 3);
+        assert_eq!(editor.row_offset, 3);
 
         editor.move_cursor(KeyCode::PageDown, 3);
         assert_eq!(editor.cy, 5);
+        assert_eq!(editor.cx, 2);
 
         editor.move_cursor(KeyCode::PageUp, 4);
         assert_eq!(editor.cy, 1);
 
         editor.move_cursor(KeyCode::PageUp, 4);
         assert_eq!(editor.cy, 0);
+        assert_eq!(editor.cx, 0);
+
+        // On a 1-line buffer, PageDown jumps to end of line and PageUp jumps to start of line
+        let mut one_line = Editor::new(sample_buffer(&["hello world"]));
+        one_line.cx = 3;
+        one_line.move_cursor(KeyCode::PageDown, 10);
+        assert_eq!((one_line.cx, one_line.cy), (11, 0));
+        one_line.move_cursor(KeyCode::PageUp, 10);
+        assert_eq!((one_line.cx, one_line.cy), (0, 0));
+
+        // Alt+W toggles soft_wrap and wraps cursor/scroll calculations
+        assert!(!one_line.soft_wrap);
+        one_line.handle_key_event(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT), 10);
+        assert!(one_line.soft_wrap);
+        assert_eq!(one_line.wrapped_row_height(0, 5), 3);
     }
 
     #[test]
@@ -2428,7 +3025,7 @@ mod tests {
     }
 
     #[test]
-    fn amodal_editing_and_unnamed_save_prompt_flow() {
+    fn unimodal_editing_and_unnamed_save_prompt_flow() {
         let mut editor = Editor::new(Buffer::new());
         editor.handle_key_event(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE), 24);
         editor.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), 24);
@@ -2594,6 +3191,16 @@ mod tests {
         editor.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24);
         assert_eq!(editor.prompt, PromptState::None);
         assert_eq!((editor.cx, editor.cy), (6, 0));
+
+        // Reopening search restores the previous query ("target"), and Ctrl+U clears the search buffer
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL), 24);
+        assert!(editor.format_prompt_bar(30).contains("Search [aa]: target"));
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 24);
+        assert!(
+            editor
+                .format_prompt_bar(30)
+                .starts_with(" Search [aa]:      ")
+        );
     }
 
     #[test]
@@ -2640,10 +3247,18 @@ mod tests {
         let mut buf = Buffer::from_lines(&["hello"]);
         buf.filename = Some("notes.rs".to_string());
         let mut editor = Editor::new(buf);
-        assert_eq!(editor.text_viewport(80, 24), (75, 22));
+        // Tab bar (1) + status bar (1) + always-visible prompt/message bar (1) = 3 reserved rows -> 21 text rows
+        assert_eq!(editor.text_viewport(80, 24), (75, 21));
+        assert_eq!(editor.format_prompt_bar(10), "          ");
+
+        editor.status_message = Some("Wrote 5 bytes to notes.rs".to_string());
+        assert!(
+            editor
+                .format_prompt_bar(40)
+                .starts_with(" Wrote 5 bytes to notes.rs")
+        );
 
         editor.trigger_find();
-        // Active search prompt reserves an extra row below the status bar
         assert_eq!(editor.text_viewport(80, 24), (75, 21));
 
         for ch in "very_long_search_query_tail".chars() {
@@ -2660,6 +3275,13 @@ mod tests {
         let prompt = editor.format_prompt_bar(30);
         assert_eq!(prompt.chars().count(), 30);
         assert!(prompt.ends_with("very_long_search_query_tail"));
+
+        // Pressing Ctrl+Q while in search mode exits search mode first; pressing Ctrl+Q again quits
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL), 21);
+        assert!(!editor.has_prompt_bar());
+        assert!(!editor.should_quit);
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL), 21);
+        assert!(editor.should_quit);
     }
 
     #[test]
@@ -2810,6 +3432,27 @@ mod tests {
             editor.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 24);
         }
         assert_eq!(editor.buffer.contents(), "don't");
+
+        // Angle-bracket auto-pairs: "Vec<usize>" auto-closes '<' after 'c' and skips over '>'
+        let mut rust_ed = Editor::new(Buffer::with_filename("main.rs"));
+        for ch in "Vec<usize>".chars() {
+            rust_ed.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 24);
+        }
+        assert_eq!(rust_ed.buffer.contents(), "Vec<usize>");
+
+        // Multi-level JSON bracket newline expansion (`{|}` -> 3 lines with extra indent layer)
+        let mut json_ed = Editor::new(Buffer::with_filename("data.json"));
+        json_ed.handle_key_event(KeyEvent::new(KeyCode::Char('{'), KeyModifiers::NONE), 24);
+        json_ed.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24);
+        for ch in "\"nested\": {".chars() {
+            json_ed.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), 24);
+        }
+        json_ed.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24);
+        assert_eq!(
+            json_ed.buffer.contents(),
+            "{\n  \"nested\": {\n    \n  }\n}"
+        );
+        assert_eq!((json_ed.cx, json_ed.cy), (4, 2));
     }
 
     #[test]
@@ -3054,6 +3697,47 @@ mod tests {
         editor.handle_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), 5);
         assert_eq!((editor.cx, editor.cy, editor.row_offset), (5, 0, 0));
         assert!(editor.is_cursor_visible(5));
+
+        // Horizontal wheel scroll moves col_offset and respects invert_horizontal_scroll and Alt+Scroll
+        let mut h_editor = Editor::new(Buffer::from_lines(&["012345678901234567890123456789"]));
+        h_editor.handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollRight,
+                column: 5,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            24,
+        );
+        assert_eq!(h_editor.col_offset, 6);
+        h_editor.handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 5,
+                row: 1,
+                modifiers: KeyModifiers::ALT,
+            },
+            80,
+            24,
+        );
+        assert_eq!(h_editor.col_offset, 12);
+        h_editor.config.invert_horizontal_scroll = true;
+        h_editor.handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollRight,
+                column: 5,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            80,
+            24,
+        );
+        assert_eq!(h_editor.col_offset, 6);
+
+        // Soft wrap keeps whole words intact across wrapped segments
+        let wrap_row = crate::buffer::Row::from("hello world");
+        assert_eq!(wrap_row.wrap_segments(8), vec![(0, 6), (6, 11)]);
     }
 
     #[test]
@@ -3075,9 +3759,16 @@ mod tests {
         let mut editor = Editor::new(Buffer::new());
         assert!(editor.show_welcome);
         assert!(!editor.show_help);
-        assert_eq!(editor.text_viewport(80, 24), (75, 22));
+        assert_eq!(editor.text_viewport(80, 24), (75, 21));
         assert!(editor.format_tab_line(30).starts_with(" [No Name] │"));
-        assert!(!editor.format_welcome_box().is_empty());
+        let welcome_box = editor.format_welcome_box();
+        assert!(!welcome_box.is_empty());
+        let welcome_w = str_display_width(&welcome_box[0]);
+        assert!(
+            welcome_box
+                .iter()
+                .all(|l| str_display_width(l) == welcome_w)
+        );
         assert_eq!(editor.config.theme.background, None);
         assert_eq!(editor.config.theme.gutter_bg, None);
 
@@ -3101,10 +3792,69 @@ mod tests {
         // F1 opens the help overlay; typing while help is open does not mutate the buffer, and Esc closes help
         editor.handle_key_event(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), 22);
         assert!(editor.show_help);
-        assert!(!editor.format_help_box().is_empty());
+        let help_box = editor.format_help_box();
+        assert!(!help_box.is_empty());
+        let help_w = str_display_width(&help_box[0]);
+        assert!(help_box.iter().all(|l| str_display_width(l) == help_w));
         editor.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 22);
         assert_eq!(editor.buffer.contents(), "a");
         editor.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 22);
         assert!(!editor.show_help);
+
+        // Ctrl+Q also closes the help overlay without quitting
+        editor.handle_key_event(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), 22);
+        assert!(editor.show_help);
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL), 22);
+        assert!(!editor.show_help);
+        assert!(!editor.should_quit);
+    }
+
+    #[test]
+    fn cycle_case_switches_selection_between_lower_title_and_upper() {
+        let mut editor = Editor::new(Buffer::from_lines(&["hello world"]));
+        // Without a selection, Ctrl+U is a no-op
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 22);
+        assert_eq!(editor.buffer.contents(), "hello world");
+        assert!(!editor.buffer.dirty);
+
+        // Select all ("hello world") and cycle: lower -> Title Case -> UPPERCASE -> lower
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), 22);
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 22);
+        assert_eq!(editor.buffer.contents(), "Hello World");
+        assert!(editor.active_selection().is_some());
+
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 22);
+        assert_eq!(editor.buffer.contents(), "HELLO WORLD");
+        assert!(editor.active_selection().is_some());
+
+        editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::ALT), 22);
+        assert_eq!(editor.buffer.contents(), "hello world");
+        assert!(!editor.buffer.dirty);
+
+        // Mixed-case ("hElLo wOrLd") transitions directly to UPPERCASE
+        let mut mixed_editor = Editor::new(Buffer::from_lines(&["hElLo wOrLd"]));
+        mixed_editor.handle_key_event(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL), 22);
+        mixed_editor.handle_key_event(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 22);
+        assert_eq!(mixed_editor.buffer.contents(), "HELLO WORLD");
+
+        // High-contrast theme ("contrast") and AltGr (CONTROL | ALT + symbol/Unicode) support
+        let contrast_cfg = Config {
+            syntax_theme: "contrast".to_string(),
+            ..Config::default()
+        };
+        let mut contrast_editor = Editor::with_config(Buffer::new(), contrast_cfg);
+        assert!(contrast_editor.highlighter.is_contrast());
+        assert_eq!(
+            contrast_editor.config.theme.foreground,
+            Some((255, 255, 255))
+        );
+        contrast_editor.handle_key_event(
+            KeyEvent::new(
+                KeyCode::Char('€'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            22,
+        );
+        assert_eq!(contrast_editor.buffer.contents(), "€");
     }
 }
